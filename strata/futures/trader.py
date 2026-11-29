@@ -1,9 +1,10 @@
-"""Timed-stop trade manager for CoinDCX futures (service: strata@coindcx_trades).
+"""Timed-stop trade manager (services: strata@coindcx_trades, strata@delta_trades).
 
-Runs every trade in config/trades.yaml side by side (one active trade per pair). Each trade goes:
+The same manager runs on any exchange; the executor (executors.py, delta.py) does the talking.
+Runs every trade in the exchange's config file side by side (one active trade per pair). Each trade goes:
 
     new -> [entering] -> entry_working (limit only) -> open -> closed
-                    \\-> rejected / cancelled / failed (with a note saying why)
+                    \\-> rejected / cancelled / failed / hands_off (with a note saying why)
 
 While open, every price tick goes through:
   1. take profits, nearest first: partial closes; the last one closes everything
@@ -12,6 +13,11 @@ While open, every price tick goes through:
 State is saved to state/trades_state.json after every step, so a restart (power cut, crash, update)
 continues where it left off, timer included. Once a trade has started, its plan is frozen in the
 state file: editing config/trades.yaml can't change or orphan a trade that is already running.
+
+Manual trading is respected: pairs in blocked_pairs (or outside allowed_pairs) are never traded,
+a pair that already has a position or open orders is refused, only Strata's own orders are ever
+cancelled, and if the position grows beyond Strata's own size (a manual trade was added) Strata
+stops touching it ("hands_off") and says so.
 
 To extend: on_take_profit() below is the place for "move the stop after a take profit".
 """
@@ -29,7 +35,7 @@ from .stops import HIT_SL2, TIMER_EXPIRED, TIMER_RESET, TIMER_STARTED, TimedStop
 log = logging.getLogger("strata.trades")
 
 ACTIVE = ("entering", "entry_working", "open")
-FINAL = ("closed", "cancelled", "rejected", "failed", "invalid")
+FINAL = ("closed", "cancelled", "rejected", "failed", "invalid", "hands_off")
 # invalid  = the config entry itself is wrong; fixing it (same id) lets it run
 # rejected = refused at start time (price, size, busy pair...); never retried by itself
 
@@ -52,6 +58,7 @@ class TradeState:
     timer_started_at: float | None = None
     last_tick_ms: int = 0
     inr_rate: float = 0.0                         # INR per USDT used to size an INR-margin trade
+    order_ids: list = field(default_factory=list) # orders Strata placed for this trade (only these get cancelled)
     realized_pnl: float = 0.0                     # USDT, after fees
     fees: float = 0.0
     opened_at: str = ""
@@ -63,11 +70,16 @@ def _now_iso():
 
 
 class TradeManager:
-    def __init__(self, plans, executor, state_dir: Path, log_dir: Path, rejected=None):
+    def __init__(self, plans, executor, state_dir: Path, log_dir: Path, rejected=None, *,
+                 state_file="trades_state.json", csv_file="trades_coindcx_trades.csv",
+                 allowed_pairs=None, blocked_pairs=None):
         self.ex = executor
         self.mode = executor.mode
-        self.state_path = Path(state_dir) / "trades_state.json"
-        self.csv_path = Path(log_dir) / "trades_coindcx_trades.csv"
+        self.exchange = getattr(executor, "exchange_name", "the exchange")
+        self.allowed_pairs = set(allowed_pairs or [])
+        self.blocked_pairs = set(blocked_pairs or [])
+        self.state_path = Path(state_dir) / state_file
+        self.csv_path = Path(log_dir) / csv_file
         raw = load_json(self.state_path, {})
         self.state = {tid: TradeState(**s) for tid, s in raw.items()}
         self.plans = {}
@@ -157,6 +169,13 @@ class TradeManager:
     def start(self, plan, st, all_ticks, now):
         if not plan.enabled:
             return
+        if plan.pair in self.blocked_pairs:
+            return self.finish(plan, st, "rejected", f"{plan.pair} is in blocked_pairs (kept for manual trading)")
+        if self.allowed_pairs and plan.pair not in self.allowed_pairs:
+            return self.finish(plan, st, "rejected", f"{plan.pair} is not in allowed_pairs")
+        if plan.margin_currency not in self.ex.margin_currencies:
+            return self.finish(plan, st, "rejected", f"{self.exchange} trades use margin_currency "
+                               f"{' or '.join(self.ex.margin_currencies)}, not {plan.margin_currency}")
         busy = [tid for tid, s in self.state.items() if tid != plan.id and s.phase in ACTIVE
                 and self.plans.get(tid) and self.plans[tid].pair == plan.pair]
         if busy:
@@ -189,10 +208,10 @@ class TradeManager:
         st.phase = "entering"
         self.save()                                   # saved BEFORE the order: a crash can't cause a double entry
         if plan.is_market:
-            filled, avg = self.ex.market_open(plan, qty, price)
+            filled, avg = self.ex.market_open(plan, st, qty, price)
             self.entry_done(plan, st, filled, avg, now, maker=False)
         else:
-            st.entry_order_id = self.ex.limit_open(plan, qty, plan.entry)
+            st.entry_order_id = self.ex.limit_open(plan, st, qty, plan.entry)
             st.entry_placed_at = now
             st.phase = "entry_working"
             self.record(plan, "entry_order", qty, plan.entry,
@@ -206,12 +225,14 @@ class TradeManager:
         elif filled > 0:
             self.entry_done(plan, st, filled, avg, now, maker=not plan.is_market)
         else:
-            self.finish(plan, st, "failed", "entry was interrupted and nothing is on CoinDCX; not retried")
+            self.finish(plan, st, "failed", f"entry was interrupted and nothing is on {self.exchange}; not retried")
 
     def work_entry(self, plan, st, new_ticks, now):
         filled, avg, still_open = self.ex.entry_progress(plan, st, new_ticks)
-        if filled > 0 and not st.protected:
-            st.entry_price = st.entry_price or avg
+        grew = filled > st.qty + 1e-12
+        if filled > 0 and (not st.protected or (self.ex.resize_protection and grew)):
+            # first fill: put sl2 on the exchange right away; more fills: re-size it (Delta)
+            st.entry_price, st.qty = avg or st.entry_price, filled
             if not self.protect(plan, st, filled, entry_still_open=still_open):
                 return                              # couldn't protect: entry cancelled and position closed
         if not still_open:
@@ -241,9 +262,9 @@ class TradeManager:
                     note=(note or ("market" if plan.is_market else "limit filled"))
                     + f"; TPs {'/'.join(f'{q:g}' for q in st.tp_qty)}; sl1 {st.sl1:g} sl2 {st.sl2:g}"
                     + (f"; INR/USDT {st.inr_rate:g}" if st.inr_rate else ""))
-        if not st.protected and not self.protect(plan, st, filled):
+        if (not st.protected or self.ex.resize_protection) and not self.protect(plan, st, filled):
             return
-        _, _, liq = self.ex.position(plan, st)
+        _, _, liq = self.ex.position(plan, st, liq=True)
         if liq and plan.direction * liq >= plan.direction * st.sl2:
             log.critical("%s: liquidation price %s is at or before sl2 %s: the exchange would liquidate "
                          "before sl2 fires. Lower the leverage on the next trade.", plan.id, liq, st.sl2)
@@ -257,11 +278,12 @@ class TradeManager:
             st.protected = True
             return True
         except Exception as e:
-            log.exception("%s: could not place sl2 on CoinDCX; closing so the trade is never unprotected", plan.id)
+            log.exception("%s: could not place sl2 on %s; closing so the trade is never unprotected", plan.id,
+                          self.exchange)
             if entry_still_open:
                 self.ex.cancel_entry(plan, st)
             st.qty = st.qty or filled
-            self.close(plan, st, st.entry_price, f"could not place stop on CoinDCX: {e}")
+            self.close(plan, st, st.entry_price, f"could not place stop on {self.exchange}: {e}")
             return False
 
     # ================= open trade =================
@@ -270,6 +292,15 @@ class TradeManager:
         held, _, _ = self.ex.position(plan, st)
         if held <= 0:
             return self.closed_outside(plan, st, new_ticks)
+        if held > st.qty * 1.0001 + 1e-12:
+            # Someone added to the position by hand. Strata can't tell its part from theirs, so it
+            # stops touching the pair rather than closing or cancelling anything that isn't its own.
+            log.critical("%s: %s position on %s is %g, more than Strata's %g: a manual trade was added. "
+                         "Strata stops managing it.", plan.id, self.exchange, plan.pair, held, st.qty)
+            return self.finish(plan, st, "hands_off",
+                               f"position grew to {held:g} (Strata's part {st.qty:g}): manual trade detected; "
+                               f"Strata no longer manages it. Its exchange stop/take profit may still be set: "
+                               f"check {self.exchange} by hand")
         if held < st.qty - 1e-12:
             log.warning("%s: position shrank outside Strata (%g -> %g)", plan.id, st.qty, held)
             st.qty = held
@@ -323,6 +354,8 @@ class TradeManager:
             st.fees += fee
             self.record(plan, f"tp{i + 1}", qty, fill, pnl=pnl, fee=fee,
                         note=f"take profit {i + 1} at {tp.price:g} ({tp.percent:g}%)")
+            if self.ex.resize_protection and not self.protect(plan, st, st.qty):
+                return True                        # couldn't re-place the stop for the rest: it was closed
             self.on_take_profit(plan, st, i)
         return False
 
@@ -349,13 +382,13 @@ class TradeManager:
         self.finish(plan, st, "closed", f"{reason}; total P&L {st.realized_pnl:+.4f} USDT")
 
     def closed_outside(self, plan, st, new_ticks):
-        """The position is gone: CoinDCX's sl2 or last-TP order fired (e.g. while we were offline)."""
+        """The position is gone: the exchange's sl2 or last-TP order fired (e.g. while we were offline)."""
         price = new_ticks[-1][1] if new_ticks else None
         d, last_tp = plan.direction, plan.take_profits[-1].price
         if price is not None and d * price <= d * st.sl1:
-            est, why = st.sl2, "sl2 fired on CoinDCX"
+            est, why = st.sl2, f"sl2 fired on {self.exchange}"
         elif price is not None and (plan.reached(price, last_tp) or abs(price - last_tp) / last_tp < 0.003):
-            est, why = last_tp, "last take profit fired on CoinDCX"
+            est, why = last_tp, f"last take profit fired on {self.exchange}"
         else:
             est, why = (price or st.entry_price), "position closed outside Strata"
         qty = st.qty
@@ -392,28 +425,59 @@ class TradeManager:
         return out
 
 
-def run(root: Path, env: dict):
-    """Entry point: main.py --platform coindcx_trades."""
+EXCHANGES = {
+    # config file (server-only) / example in git / state file / trade log / healthcheck env var
+    "coindcx": dict(config="trades.yaml", example="trades.example.yaml", state="trades_state.json",
+                    csv="trades_coindcx_trades.csv", hc="HC_PING_COINDCX_TRADES", default_margin=None),
+    "delta": dict(config="delta_trades.yaml", example="delta_trades.example.yaml", state="delta_trades_state.json",
+                  csv="trades_delta_trades.csv", hc="HC_PING_DELTA_TRADES", default_margin="USD"),
+}
+
+
+def build_executor(exchange, cfg, env, mode):
+    if exchange == "coindcx":
+        from .coindcx_futures import CoinDCXFutures
+        from .executors import LiveExecutor, PaperExecutor
+        client = CoinDCXFutures(env.get("COINDCX_API_KEY", ""), env.get("COINDCX_API_SECRET", ""),
+                                notification=cfg.get("notification", "email_notification"))
+        return (LiveExecutor if mode == "live" else PaperExecutor)(client, cfg.get("inr_per_usdt"))
+    if exchange == "delta":
+        from .delta import DeltaClient, DeltaLiveExecutor
+        from .executors import PaperExecutor
+        client = DeltaClient(env.get("DELTA_API_KEY", ""), env.get("DELTA_API_SECRET", ""),
+                             base_url=cfg.get("base_url") or None, price_source=cfg.get("price_source", "mark"))
+        return DeltaLiveExecutor(client) if mode == "live" else PaperExecutor(client)
+    raise ValueError(f"unknown exchange {exchange!r}")
+
+
+def run(root: Path, env: dict, exchange="coindcx"):
+    """Entry point: main.py --platform coindcx_trades | delta_trades."""
     import yaml
 
     from ..healthcheck import ping
-    from .coindcx_futures import CoinDCXFutures
-    from .executors import LiveExecutor, PaperExecutor
 
-    path = root / "config" / "trades.yaml"                 # the server's own file, not in git
+    x = EXCHANGES[exchange]
+    path = root / "config" / x["config"]                    # the server's own file, not in git
     if not path.exists():
-        path = root / "config" / "trades.example.yaml"
-        log.warning("config/trades.yaml not found; using the example file (copy it to start trading)")
+        path = root / "config" / x["example"]
+        log.warning("config/%s not found; using the example file (copy it to start trading)", x["config"])
     cfg = yaml.safe_load(path.read_text()) or {}
     mode = env.get("TRADING_MODE", "paper").lower()
-    client = CoinDCXFutures(env.get("COINDCX_API_KEY", ""), env.get("COINDCX_API_SECRET", ""),
-                            notification=cfg.get("notification", "email_notification"))
-    executor = (LiveExecutor if mode == "live" else PaperExecutor)(client, cfg.get("inr_per_usdt"))
-    plans, rejected = load_plans(cfg.get("trades"), log)
-    mgr = TradeManager(plans, executor, root / "state", root / "logs", rejected)
-    hc = env.get("HC_PING_COINDCX_TRADES")
+    executor = build_executor(exchange, cfg, env, mode)
+    raw = cfg.get("trades") or []
+    if x["default_margin"]:
+        raw = [{"margin_currency": x["default_margin"], **(t or {})} for t in raw]
+    plans, rejected = load_plans(raw, log)
+    mgr = TradeManager(plans, executor, root / "state", root / "logs", rejected,
+                       state_file=x["state"], csv_file=x["csv"],
+                       allowed_pairs=cfg.get("allowed_pairs"), blocked_pairs=cfg.get("blocked_pairs"))
+    hc = env.get(x["hc"])
     poll = float(cfg.get("poll_seconds", 1))
-    log.info("CoinDCX timed-stop trader starting in %s mode with %d trade(s) in config", mode.upper(), len(plans))
+    log.info("%s timed-stop trader starting in %s mode with %d trade(s) in config", executor.exchange_name,
+             mode.upper(), len(plans))
+    if mgr.blocked_pairs or mgr.allowed_pairs:
+        log.info("  pair guard: blocked %s, allowed %s", sorted(mgr.blocked_pairs) or "-",
+                 sorted(mgr.allowed_pairs) or "all")
     for tid, st in mgr.state.items():
         log.info("  %s: %s %s", tid, st.phase, st.note)
     last_status, last_ping, failures = 0.0, 0.0, 0

@@ -3,7 +3,8 @@
     venv/bin/python main.py --platform coindcx          # run forever (what systemd does)
     venv/bin/python main.py --platform coindcx --once   # one loop, then exit (for testing)
     venv/bin/python main.py --platform coindcx_futures  # price-level futures bot (config/coindcx_futures.yaml)
-    venv/bin/python main.py --platform coindcx_trades   # timed-stop trader (config/trades.yaml)
+    venv/bin/python main.py --platform coindcx_trades   # timed-stop trader on CoinDCX (config/trades.yaml)
+    venv/bin/python main.py --platform delta_trades     # timed-stop trader on Delta India (config/delta_trades.yaml)
 """
 import argparse
 import logging
@@ -17,7 +18,7 @@ from strata.engine import Engine
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--platform", required=True, choices=["zerodha", "coindcx", "coindcx_futures", "coindcx_trades"])
+    ap.add_argument("--platform", required=True, choices=["zerodha", "coindcx", "coindcx_futures", "coindcx_trades", "delta_trades"])
     ap.add_argument("--once", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -30,13 +31,14 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
-    if args.platform in ("coindcx_futures", "coindcx_trades"):
+    if args.platform in ("coindcx_futures", "coindcx_trades", "delta_trades"):
         env = {**read_env_file(ROOT / ".env"), **os.environ}
         if args.platform == "coindcx_futures":
             from strata.futures.price_levels import run
+            run(ROOT, env)
         else:
             from strata.futures.trader import run
-        run(ROOT, env)
+            run(ROOT, env, "delta" if args.platform == "delta_trades" else "coindcx")
         return
 
     s = load_settings(args.platform)

@@ -1,30 +1,32 @@
 # Status: where things stand
 
-Updated 2026-11-17. Keep this short. Details live in the linked docs.
+Updated 2026-11-29. Keep this short. Details live in the linked docs.
+
+## Since 2026-11-29
+- **Delta Exchange India connector** (`strata@delta_trades`) for US stock/index perps (QQQBUSD etc.),
+  built from Delta's docs as quoted by the home server. Paper first; live only on Ishwar's say-so.
+  Keys: `DELTA_API_KEY` / `DELTA_API_SECRET` (whitelisted to the server's static IPv4).
+- **Manual-trade guard** on both exchanges: `blocked_pairs` / `allowed_pairs`, busy pairs refused,
+  only Strata's own orders cancelled, and `hands_off` if a position grows by hand.
+- The server now has a static public IPv4 (confirmed 2026-11-24), and the CoinDCX keys are in `.env`
+  (a read-only call works).
 
 ## Done
-- Phase 5 on the home server: Strata installed as systemd services, all in **paper mode** (no keys).
-- **Timed-stop trader** (`strata@coindcx_trades`, [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md)): built,
-  44 tests, and checked in paper mode on live CoinDCX prices:
-  - sl2 close
-  - one-tick timer reset (6 in a row)
-  - timer expiry closing at market
-  - a partial take profit
-  - INR-margin sizing
-  - a restart mid-trade
+- Phase 5 on the home server: Strata installed as systemd services, all in **paper mode**.
+- **Timed-stop trader** on CoinDCX (`strata@coindcx_trades`, [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md)),
+  checked in paper mode on live prices: sl2 close, one-tick timer reset, timer expiry, partial take
+  profit, INR sizing, restart mid-trade.
+- Static public IPv4 on the server; CoinDCX keys bound to it (read-only call OK).
 - Earlier simple price-level bot (`strata@coindcx_futures`): idle, paper.
 
 ## Next (in order)
-1. **CoinDCX API key.** IP binding is mandatory for new keys (CoinDCX guide, 3 Nov 2026). The home
-   connection's public IP is dynamic (it changes when the router restarts), so a key bound to it
-   only works until the next change. Recreating a key is free and quick: fine for a first test.
-2. **Static IP decision**, needed anyway for Zerodha, which allows only one IP change per calendar
-   week: Airtel's static-IP add-on (preferred if the price is sensible), or a small Mumbai cloud
-   server used as a fixed exit for order traffic only. The VPS route needs a proxy setting added to
-   the CoinDCX client.
-3. Put the key in `~/strata/.env` on the server (`chmod 600`). It must never go in chat or in git.
-4. First live trade: tiny size, low leverage, then follow the checklist in
-   [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md#going-live-only-when-ishwar-says-so).
+1. On the server: list every manually traded pair in `blocked_pairs` in `config/trades.yaml` (and
+   `config/delta_trades.yaml`) BEFORE any live mode.
+2. Deploy `strata@delta_trades` in paper mode and run a paper trade on QQQBUSD.
+3. Ishwar adds `DELTA_API_KEY` / `DELTA_API_SECRET` (key whitelisted to the server's IPv4), then
+   run `venv/bin/python -m strata.futures.delta_check QQQBUSD` (read-only).
+4. First live trades only on Ishwar's say-so: smallest size, low leverage, following the checklists
+   in [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md).
 
 ## Later (agreed)
 - Move sl1/sl2 after a take profit: hook `TradeManager.on_take_profit()`.
@@ -33,4 +35,5 @@ Updated 2026-11-17. Keep this short. Details live in the linked docs.
 - Futures websocket instead of polling `/data/trades`.
 
 ## Not possible
-- The app's "Global Futures" (S&P500, NSDQ100, NVDA, pre-IPO) are not in CoinDCX's API.
+- The CoinDCX app's "Global Futures" (S&P500, NSDQ100, NVDA, pre-IPO) are not in CoinDCX's API.
+  Delta India covers the main ones (QQQBUSD, SPYBUSD, NVDABUSD, ...) through `strata@delta_trades`.

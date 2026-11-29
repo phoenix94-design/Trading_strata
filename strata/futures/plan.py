@@ -88,7 +88,7 @@ class TradePlan:
     sl1: float
     sl2: float
     sl1_timer_minutes: float
-    margin_currency: str = "USDT"   # USDT or INR
+    margin_currency: str = "USDT"   # USDT or INR on CoinDCX, USD on Delta
     entry_expiry_minutes: float | None = None
     enabled: bool = True            # false = don't start it (an already-open trade is still managed)
     extra: dict = field(default_factory=dict)   # room for future per-trade options
@@ -102,8 +102,8 @@ class TradePlan:
         if self.side not in ("long", "short"):
             raise PlanError(f"{self.id}: side must be long or short")
         self.margin_currency = str(self.margin_currency).upper().strip()
-        if self.margin_currency not in ("USDT", "INR"):
-            raise PlanError(f"{self.id}: margin_currency must be USDT or INR")
+        if self.margin_currency not in ("USDT", "INR", "USD"):
+            raise PlanError(f"{self.id}: margin_currency must be USDT or INR (CoinDCX) or USD (Delta)")
         self.margin, self.sl1, self.sl2 = float(self.margin), float(self.sl1), float(self.sl2)
         self.sl1_timer_minutes = float(self.sl1_timer_minutes)
         if self.margin <= 0:
@@ -190,7 +190,8 @@ class TradePlan:
         return None
 
     def margin_in_usdt(self, inr_per_usdt):
-        return self.margin if self.margin_currency == "USDT" else self.margin / inr_per_usdt
+        """USDT and USD count 1:1; INR is converted at the exchange's rate."""
+        return self.margin / inr_per_usdt if self.margin_currency == "INR" else self.margin
 
     def quantity(self, price, inst: Instrument, inr_per_usdt=None):
         """Position size from margin x leverage, rounded down to the pair's quantity step."""

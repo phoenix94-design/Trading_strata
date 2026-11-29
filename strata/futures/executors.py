@@ -1,10 +1,13 @@
 """Executors carry out what the trade manager decides.
 
-PaperExecutor  simulated fills on real CoinDCX prices (TRADING_MODE=paper, the default)
-LiveExecutor   real CoinDCX orders (TRADING_MODE=live)
+PaperExecutor      simulated fills on real prices, for any exchange client (TRADING_MODE=paper, the default)
+LiveExecutor       real CoinDCX orders (TRADING_MODE=live)
+DeltaLiveExecutor  real Delta Exchange India orders (in delta.py)
 
-The manager (trader.py) never talks to CoinDCX directly, so the strategy logic is identical in both
-modes and can be tested with a fake price feed.
+The manager (trader.py) never talks to an exchange directly, so the strategy logic is identical in
+every mode and can be tested with a fake price feed. A client gives the executor:
+    ticks(pair) -> [(timestamp_ms, price)], rules(pair, margin_currency) -> Instrument,
+    last_price(pair), plus exchange_name and margin_currencies.
 
 How a live trade is protected on CoinDCX itself (works even when the home server is off):
   * sl2 is a whole-position stop_market, and the LAST take profit is a whole-position
@@ -24,24 +27,27 @@ log = logging.getLogger("strata.trades")
 
 class Executor(ABC):
     mode = "paper"
+    # True when the exchange's stops have a fixed size and must be re-placed after the position
+    # changes (Delta). CoinDCX's create_tpsl covers the whole position, so it stays False there.
+    resize_protection = False
 
     def __init__(self, client, inr_per_usdt_override=None):
         self.client = client
         self.inr_override = inr_per_usdt_override
+        self.exchange_name = getattr(client, "exchange_name", "the exchange")
+        self.margin_currencies = tuple(getattr(client, "margin_currencies", ("USDT", "INR")))
         self._inst, self._rate = {}, (0.0, 0.0)
 
     # ---------- market data (same in both modes) ----------
     def ticks(self, pair):
-        """Recent trades as [(timestamp_ms, price)], oldest first."""
-        rows = self.client.trades(pair)
-        return sorted((int(float(t["timestamp"])), float(t["price"])) for t in rows)
+        """Recent prices as [(timestamp_ms, price)], oldest first."""
+        return self.client.ticks(pair)
 
     def instrument(self, plan: TradePlan) -> Instrument:
         key = (plan.pair, plan.margin_currency)
         cached = self._inst.get(key)
         if not cached or time.time() - cached[0] > 3600:
-            raw = self.client.instrument(plan.pair, plan.margin_currency)
-            cached = (time.time(), Instrument.from_api(plan.pair, raw))
+            cached = (time.time(), self.client.rules(plan.pair, plan.margin_currency))
             self._inst[key] = cached
         return cached[1]
 
@@ -58,12 +64,12 @@ class Executor(ABC):
         """Checks and settings before the entry order (live: pair must be flat, leverage set)."""
 
     @abstractmethod
-    def market_open(self, plan, qty, price_hint):
-        """Returns (filled_qty, avg_price)."""
+    def market_open(self, plan, st, qty, price_hint):
+        """Returns (filled_qty, avg_price). Record any order id in st.order_ids."""
 
     @abstractmethod
-    def limit_open(self, plan, qty, price):
-        """Returns the order id."""
+    def limit_open(self, plan, st, qty, price):
+        """Returns the order id (also recorded in st.order_ids)."""
 
     @abstractmethod
     def entry_progress(self, plan, st, new_ticks):
@@ -87,8 +93,9 @@ class Executor(ABC):
     def close(self, plan, st, price_hint):
         """Close the whole position at market and cancel leftover orders. Returns the fill price."""
 
-    def position(self, plan, st):
-        """(open_qty, avg_price, liquidation_price) as the exchange sees it. Paper: Strata's own book."""
+    def position(self, plan, st, liq=False):
+        """(open_qty, avg_price, liquidation_price) as the exchange sees it. Paper: Strata's own book.
+        liq=True asks for the liquidation price too (checked once, right after the entry)."""
         return st.qty, st.entry_price, None
 
 
@@ -100,10 +107,10 @@ class PaperExecutor(Executor):
             return float(self.inr_override)
         return self.client.spot_inr_per_usdt()
 
-    def market_open(self, plan, qty, price_hint):
+    def market_open(self, plan, st, qty, price_hint):
         return qty, price_hint
 
-    def limit_open(self, plan, qty, price):
+    def limit_open(self, plan, st, qty, price):
         return f"paper-{plan.id}"
 
     def entry_progress(self, plan, st, new_ticks):
@@ -144,7 +151,7 @@ class LiveExecutor(Executor):
     def _signed_qty(self, rec):
         return float((rec or {}).get("active_pos") or 0)
 
-    def position(self, plan, st):
+    def position(self, plan, st, liq=False):
         rec = self._record(plan)
         q = self._signed_qty(rec)
         if q * plan.direction <= 0:                 # flat (or, wrongly, the other way round)
@@ -172,18 +179,26 @@ class LiveExecutor(Executor):
         if not rec or rec.get("leverage") is None or int(float(rec["leverage"])) != plan.leverage:
             self.client.update_leverage(plan.pair, plan.leverage, plan.margin_currency)
 
-    def market_open(self, plan, qty, price_hint):
-        self.client.create_order(plan.pair, plan.open_side, "market_order", qty, plan.leverage, plan.margin_currency)
+    @staticmethod
+    def _remember(st, order):
+        oid = str((order or {}).get("id") or "")
+        if oid and oid not in st.order_ids:
+            st.order_ids.append(oid)
+        return oid
+
+    def market_open(self, plan, st, qty, price_hint):
+        self._remember(st, self.client.create_order(plan.pair, plan.open_side, "market_order", qty, plan.leverage,
+                                                    plan.margin_currency))
         rec = self._wait_for(plan, lambda q: q * plan.direction > 0)
         if not rec:
             raise CoinDCXError(f"{plan.id}: market order sent but no position appeared in 10 s; check CoinDCX")
         return abs(self._signed_qty(rec)), float(rec.get("avg_price") or price_hint)
 
-    def limit_open(self, plan, qty, price):
+    def limit_open(self, plan, st, qty, price):
         inst = self.instrument(plan)
         order = self.client.create_order(plan.pair, plan.open_side, "limit_order", qty, plan.leverage,
                                          plan.margin_currency, price=inst.fmt_price(price))
-        return str(order["id"])
+        return self._remember(st, order)
 
     def _open_orders(self, plan):
         return self.client.list_orders(plan.open_side, "open,partially_filled", plan.margin_currency)
@@ -207,6 +222,8 @@ class LiveExecutor(Executor):
         q = self._signed_qty(rec)
         filled = abs(q) if q * plan.direction > 0 else 0.0
         orders = [o for o in self._open_orders(plan) if o.get("pair") == plan.pair]
+        if orders:
+            self._remember(st, orders[0])
         return filled, float((rec or {}).get("avg_price") or 0), str(orders[0]["id"]) if orders else ""
 
     # ---------- protection and exits ----------
@@ -215,8 +232,11 @@ class LiveExecutor(Executor):
         rec = self._record(plan, fresh=True)
         if not rec or self._signed_qty(rec) == 0:
             raise CoinDCXError(f"{plan.id}: no position to protect")
-        self.client.create_tpsl(rec["id"], take_profit=inst.fmt_price(plan.take_profits[-1].price),
-                                stop_loss=inst.fmt_price(st.sl2))
+        res = self.client.create_tpsl(rec["id"], take_profit=inst.fmt_price(plan.take_profits[-1].price),
+                                      stop_loss=inst.fmt_price(st.sl2))
+        for part in ("stop_loss", "take_profit"):
+            if isinstance((res or {}).get(part), dict):
+                self._remember(st, res[part])
 
     def reduce(self, plan, st, qty, price_hint):
         inst = self.instrument(plan)
@@ -224,7 +244,8 @@ class LiveExecutor(Executor):
         qty = inst.round_qty(min(qty, held))
         if qty <= 0:
             return price_hint
-        self.client.create_order(plan.pair, plan.close_side, "market_order", qty, plan.leverage, plan.margin_currency)
+        self._remember(st, self.client.create_order(plan.pair, plan.close_side, "market_order", qty, plan.leverage,
+                                                    plan.margin_currency))
         time.sleep(1)
         rec = self._record(plan, fresh=True)
         if self._signed_qty(rec) * plan.direction < 0:
@@ -240,11 +261,38 @@ class LiveExecutor(Executor):
             if not self._wait_for(plan, lambda q: q == 0):
                 raise CoinDCXError(f"{plan.id}: exit sent but the position is still open; will retry")
         if rec:
-            try:
-                self.client.cancel_position_orders(rec["id"])      # no orphan orders left behind
-            except CoinDCXError as e:
-                log.warning("%s: cancel leftover orders: %s", plan.id, e)
+            self._cleanup(plan, st, rec)
         try:
             return self.client.last_price(plan.pair)
         except Exception:
             return price_hint
+
+    def _foreign_orders(self, plan, st):
+        """Open orders on this pair that Strata did not place (e.g. Ishwar's manual ones)."""
+        out = []
+        for side in ("buy", "sell"):
+            for o in self.client.list_orders(side, "open,partially_filled,untriggered", plan.margin_currency):
+                if o.get("pair") == plan.pair and str(o.get("id")) not in st.order_ids:
+                    out.append(o)
+        return out
+
+    def _cleanup(self, plan, st, rec):
+        """Remove leftover orders after a close, but never someone else's."""
+        try:
+            foreign = self._foreign_orders(plan, st)
+        except CoinDCXError as e:
+            log.warning("%s: could not list orders, so nothing is cancelled: %s", plan.id, e)
+            return
+        if not foreign:
+            try:
+                self.client.cancel_position_orders(rec["id"])      # only Strata's orders are on it
+            except CoinDCXError as e:
+                log.warning("%s: cancel leftover orders: %s", plan.id, e)
+            return
+        log.warning("%s: %d order(s) on %s were not placed by Strata; leaving them alone and cancelling only "
+                    "Strata's own", plan.id, len(foreign), plan.pair)
+        for oid in st.order_ids:
+            try:
+                self.client.cancel_order(oid)
+            except CoinDCXError:
+                pass                                            # already filled, triggered or gone

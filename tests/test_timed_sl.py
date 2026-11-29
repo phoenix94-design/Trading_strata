@@ -28,15 +28,17 @@ def short_trade(**kw):
 
 class FakeClient:
     """Stands in for CoinDCX's public endpoints."""
+    exchange_name = "CoinDCX"
+    margin_currencies = ("USDT", "INR")
 
     def __init__(self):
         self.feed = {}
 
-    def trades(self, pair):
-        return [{"timestamp": t, "price": p, "quantity": 1} for t, p in self.feed.get(pair, [])[-30:]]
+    def ticks(self, pair):
+        return sorted(self.feed.get(pair, [])[-30:])
 
-    def instrument(self, pair, margin_currency=None):
-        return INSTRUMENT
+    def rules(self, pair, margin_currency=None):
+        return Instrument.from_api(pair, INSTRUMENT)
 
     def spot_inr_per_usdt(self):
         return 100.0
@@ -58,7 +60,7 @@ class FakeLive(PaperExecutor):
         if self.fail_protect:
             raise RuntimeError("rejected by exchange")
 
-    def position(self, plan, st):
+    def position(self, plan, st, liq=False):
         return (st.qty if self.exchange_qty is None else self.exchange_qty), st.entry_price, None
 
     def close(self, plan, st, price_hint):
@@ -67,8 +69,8 @@ class FakeLive(PaperExecutor):
 
 
 class Sim:
-    def __init__(self, tmp_path, trades, executor=None):
-        self.tmp, self.trades_cfg = tmp_path, trades
+    def __init__(self, tmp_path, trades, executor=None, **guards):
+        self.tmp, self.trades_cfg, self.guards = tmp_path, trades, guards
         self.client = FakeClient()
         self.ex = executor or PaperExecutor(self.client, 100.0)
         self.ex.client = self.client
@@ -77,7 +79,7 @@ class Sim:
 
     def _manager(self):
         plans, rejected = load_plans(self.trades_cfg)
-        return TradeManager(plans, self.ex, self.tmp, self.tmp, rejected)
+        return TradeManager(plans, self.ex, self.tmp, self.tmp, rejected, **self.guards)
 
     def restart(self, trades=None):
         if trades is not None:
@@ -364,3 +366,81 @@ def test_inr_trade_logs_the_rate_used(tmp_path):
     sim.price(64000)
     assert sim.st().qty == 0.007 and sim.st().inr_rate == 100.0
     assert "INR/USDT 100" in sim.rows()[0]["note"]
+
+
+# ---------------- manual trading is left alone ----------------
+def test_blocked_and_allowed_pairs(tmp_path):
+    sim = Sim(tmp_path, [trade(pair="B-CL_USDT", take_profits=[{"price": 90, "percent": 100}], sl1=80, sl2=79),
+                         trade(id="eth", pair="B-ETH_USDT", take_profits=[{"price": 1900, "percent": 100}],
+                               sl1=1700, sl2=1680, margin=50),
+                         trade(id="btc")],
+              blocked_pairs=["B-CL_USDT"], allowed_pairs=["B-BTC_USDT", "B-CL_USDT"])
+    sim.price(85, pair="B-CL_USDT", dt=0)
+    sim.price(1750, pair="B-ETH_USDT", dt=0)
+    sim.price(64000)
+    assert sim.st("t1").phase == "rejected" and "blocked_pairs" in sim.st("t1").note
+    assert sim.st("eth").phase == "rejected" and "allowed_pairs" in sim.st("eth").note
+    assert sim.st("btc").phase == "open"
+
+
+def test_wrong_margin_currency_for_the_exchange(tmp_path):
+    sim = Sim(tmp_path, [trade(margin_currency="USD")])        # USD is Delta's; this fake is CoinDCX
+    sim.price(64000)
+    assert sim.st().phase == "rejected" and "USDT or INR" in sim.st().note
+
+
+def test_hands_off_when_a_manual_trade_is_added(tmp_path):
+    ex = FakeLive(FakeClient())
+    sim = Sim(tmp_path, [trade()], executor=ex)
+    sim.price(64000)
+    ex.exchange_qty = 0.007 + 0.05                          # Ishwar added 0.05 BTC by hand
+    sim.price(62400)                                         # even at sl2, Strata must not close anything
+    st = sim.st()
+    assert st.phase == "hands_off" and "manual trade" in st.note
+    assert ("close",) not in ex.calls
+
+
+class FakeCoinDCXOrders:
+    """Just enough of the CoinDCX client for LiveExecutor's cleanup after a close."""
+
+    def __init__(self, open_orders):
+        self.open_orders, self.cancelled, self.cancelled_all = open_orders, [], False
+
+    def position_record(self, pair, margin_currency=None):
+        return {"id": "pos1", "pair": pair, "active_pos": 0.0}
+
+    def list_orders(self, side, statuses, margin_currency=None):
+        return [o for o in self.open_orders if o["side"] == side]
+
+    def cancel_order(self, oid):
+        self.cancelled.append(oid)
+
+    def cancel_position_orders(self, pid):
+        self.cancelled_all = True
+
+    def last_price(self, pair):
+        return 64000.0
+
+
+def _closed_trade_state(order_ids):
+    from strata.futures.trader import TradeState
+    return TradeState(phase="open", qty=0.0, order_ids=list(order_ids))
+
+
+def test_cleanup_never_cancels_manual_orders():
+    from strata.futures.executors import LiveExecutor
+    plan = TradePlan(**trade())
+    manual = {"id": "manual-1", "pair": "B-BTC_USDT", "side": "sell"}
+    mine = {"id": "sl-1", "pair": "B-BTC_USDT", "side": "sell"}
+    client = FakeCoinDCXOrders([manual, mine])
+    LiveExecutor(client).close(plan, _closed_trade_state(["sl-1"]), 64000)
+    assert client.cancelled == ["sl-1"] and not client.cancelled_all      # only Strata's own
+
+
+def test_cleanup_cancels_all_when_every_order_is_strata_s():
+    from strata.futures.executors import LiveExecutor
+    plan = TradePlan(**trade())
+    client = FakeCoinDCXOrders([{"id": "sl-1", "pair": "B-BTC_USDT", "side": "sell"},
+                                {"id": "other-pair", "pair": "B-CL_USDT", "side": "buy"}])
+    LiveExecutor(client).close(plan, _closed_trade_state(["sl-1"]), 64000)
+    assert client.cancelled_all and client.cancelled == []

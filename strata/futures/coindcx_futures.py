@@ -20,6 +20,8 @@ import time
 
 import requests
 
+from .plan import Instrument
+
 HOST = "https://api.coindcx.com"
 API = f"{HOST}/exchange/v1/derivatives/futures"
 
@@ -29,6 +31,9 @@ class CoinDCXError(RuntimeError):
 
 
 class CoinDCXFutures:
+    exchange_name = "CoinDCX"
+    margin_currencies = ("USDT", "INR")
+
     def __init__(self, api_key="", api_secret="", margin_currency="USDT", notification="email_notification"):
         self.key, self.secret = api_key, api_secret
         self.margin_currency = margin_currency
@@ -48,6 +53,13 @@ class CoinDCXFutures:
     def last_price(self, pair):
         trades = self.trades(pair)
         return float(max(trades, key=lambda t: t["timestamp"])["price"])
+
+    def ticks(self, pair):
+        """Recent trades as [(timestamp_ms, price)], oldest first (what the trade manager reads)."""
+        return sorted((int(float(t["timestamp"])), float(t["price"])) for t in self.trades(pair))
+
+    def rules(self, pair, margin_currency=None):
+        return Instrument.from_api(pair, self.instrument(pair, margin_currency))
 
     def instrument(self, pair, margin_currency=None):
         params = {"pair": pair}

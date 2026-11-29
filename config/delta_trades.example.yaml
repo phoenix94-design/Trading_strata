@@ -1,0 +1,34 @@
+# Trades on Delta Exchange India for the timed-stop strategy (service: strata@delta_trades).
+# Same rules and fields as config/trades.example.yaml (see docs/TIMED_SL_STRATEGY.md), except:
+#   * pair is a Delta symbol: QQQBUSD (Nasdaq 100), SPYBUSD (S&P 500), NVDABUSD, AAPLBUSD, BTCUSD ...
+#   * margin is in USD (margin_currency defaults to USD)
+#   * sizes are whole contracts: margin x leverage / price, rounded DOWN to the contract size
+#     (QQQBUSD: 0.01 QQQB per contract)
+# This is the EXAMPLE kept in git. The server uses config/delta_trades.yaml (copied by install.sh).
+# Add a trade with a NEW id, then: sudo systemctl restart strata@delta_trades
+
+poll_seconds: 1
+# Which price drives sl1/sl2, the timer and take profits: mark (default, steadier on thin stock
+# perps) or last_traded. Delta's own stop orders trigger on the same price type.
+price_source: mark
+base_url:                  # blank = https://api.india.delta.exchange
+
+# Pair guard, as on CoinDCX: blocked pairs are never traded; a non-empty allowed list means only those.
+blocked_pairs: []
+allowed_pairs: []
+
+trades:
+  # Example (switched off). Long the Nasdaq 100 perp with two take profits and a 10-minute sl1 timer.
+  - id: example-qqq-long
+    enabled: false
+    pair: QQQBUSD
+    side: long
+    entry: market
+    margin: 50               # USD
+    leverage: 5
+    take_profits:
+      - {price: 665, percent: 50}
+      - {price: 675, percent: 50}
+    sl1: 648
+    sl2: 644
+    sl1_timer_minutes: 10

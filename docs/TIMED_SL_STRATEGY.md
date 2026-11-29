@@ -1,9 +1,14 @@
-# Timed-stop strategy (CoinDCX futures)
+# Timed-stop strategy (CoinDCX and Delta Exchange India futures)
 
-Ishwar's main strategy, agreed 2026-11-17. Service: `strata@coindcx_trades`. Trades are set in
-`config/trades.yaml` on the server. That file is not in git; `install.sh` creates it from
-`config/trades.example.yaml`. This file is the handoff: the rules, how to add a trade, how it runs, and
-how to change it.
+Ishwar's main strategy, agreed 2026-11-17. It runs on two exchanges with the same rules and code:
+
+| Exchange | Service | Trades file (server-only, not in git) | Example in git |
+|---|---|---|---|
+| CoinDCX (crypto, gold, oil; USDT or ₹ margin) | `strata@coindcx_trades` | `config/trades.yaml` | `config/trades.example.yaml` |
+| Delta Exchange India (US stock/index perps such as QQQBUSD, SPYBUSD, NVDABUSD; USD margin) | `strata@delta_trades` | `config/delta_trades.yaml` | `config/delta_trades.example.yaml` |
+
+`install.sh` creates the trades files from the examples. This file is the handoff: the rules, how to
+add a trade, how it runs, and how to change it. Delta specifics are in "Delta Exchange India" below.
 
 ## The rules
 
@@ -15,7 +20,8 @@ how to change it.
 | Take profits | One or more. Each closes a set **percent** of the position, and the percents must add up to **exactly 100**. The last one closes whatever is left. |
 | sl1 / sl2 | Two stops. sl1 is nearer the entry and sl2 is further away. See the next section. |
 | Margin, leverage | Asked before every trade. Margin is given in USDT or ₹. |
-| Several trades | Yes, side by side. Only one active trade per pair, because CoinDCX keeps one position per pair. |
+| Several trades | Yes, side by side. Only one active trade per pair, because each exchange keeps one position per pair. |
+| Manual trading | Left alone: see "Manual trades are never touched". |
 | Later | Moving the stops after a take profit (hook ready, see "Extending"). Telegram alerts. |
 
 ### The two stops (long; a short is the mirror image)
@@ -86,6 +92,22 @@ rate), rounded **down** to the pair's step. Example: 50 USDT × 5 at 63,500 = 0.
 are 0.0118%. A market round trip on BTC costs ~0.12%, so take profits very close to the entry can't
 make money.
 
+## Manual trades are never touched
+
+Ishwar also trades by hand on the same accounts. Strata protects those trades in four ways:
+1. **Pair guard** (top of each trades file): `blocked_pairs` are never traded. If `allowed_pairs`
+   is non-empty, only those pairs are traded. Put every pair traded by hand in `blocked_pairs`.
+2. **Busy pair refused:** a trade is refused if its pair already has a position or open orders on
+   the exchange.
+3. **Only its own orders cancelled:** Strata tracks the ids of the orders it placed (on Delta also
+   a `client_order_id` prefix `st-`) and cancels only those. On CoinDCX the
+   cancel-all-for-position call is used only when every open order on the pair is Strata's.
+   Cancel-all and close-all endpoints are never used.
+4. **Hands off if the position grows:** if the exchange position becomes bigger than Strata's own
+   size (someone added to it by hand), Strata stops managing it, closes nothing, and sets phase
+   `hands_off` with a note. Its exchange stop and take profit may still be on the position, so
+   check by hand.
+
 ## What runs where
 
 | Piece | Where | Works when the home server is off? |
@@ -128,6 +150,31 @@ position. After every close, Strata cancels any leftover orders for the position
          limit entry fills. If it is, sl2 could go on CoinDCX before the fill.
 3. Set `TRADING_MODE=live` in `.env` and run `sudo systemctl restart strata@coindcx_trades`.
 
+## Delta Exchange India
+
+Why: the CoinDCX app's "Global Futures" (Nasdaq 100, S&P 500, US stocks) are not in CoinDCX's API.
+Delta India lists them as perpetuals: QQQBUSD (Nasdaq 100), SPYBUSD, TQQQBUSD, NVDABUSD, AAPLBUSD,
+TSLABUSD, MSFTBUSD, AMZNBUSD, METABUSD, GOOGLBUSD.
+
+| Topic | Delta |
+|---|---|
+| Margin | **USD** (`margin_currency` defaults to USD in `delta_trades.yaml`; USDT/INR are refused). |
+| Size | Whole **contracts**. QQQBUSD: 1 contract = 0.01 QQQB (~$6.5). Quantity = margin × leverage ÷ price, rounded down to whole contracts; e.g. 100 USD × 5 at 655 = 0.76 = 76 contracts. |
+| Leverage | Max = 100 ÷ initial margin (QQQBUSD: 4% → 25x). Set on the product before each entry. |
+| Fees | 0.02% maker / 0.02% taker on QQQBUSD, plus 18% GST (Strata adds it in its P&L). |
+| Prices | `price_source: mark` (default): the mark price, sampled every poll. `last_traded` uses public trades instead. The stocks trade thinly (QQQBUSD ~$0.3M a day, and a 50-contract market order moved it ~0.5%), so the mark price is the steadier signal. Delta's stop orders trigger on the same price type. |
+| Hours | Trades 24/7 (the index follows the QQQB token on Binance). Expect gaps at the US open. Entries need `product_trading_status` = operational. |
+| Protection | sl2 and the last take profit are **reduce_only stop orders** (market on trigger), sized to the position and re-placed after every partial take profit. Bracket orders are not used (QQQBUSD has `show_bracket_orders=false`). Every exit Strata sends is `reduce_only`, so it can never flip a position. |
+| Keys | `DELTA_API_KEY`, `DELTA_API_SECRET` in `.env`. Trading keys need a whitelisted **India IPv4** (the server's static IPv4). Strata talks to Delta over IPv4 only, because the IPv6 address changes. |
+| Check keys | `venv/bin/python -m strata.futures.delta_check QQQBUSD` reads the position, open orders and leverage. It never places or cancels anything. |
+
+To confirm on the first live Delta trade (smallest size, low leverage):
+- [ ] `delta_check` shows `signed OK`
+- [ ] entry fills in whole contracts, and the position shows on Delta
+- [ ] two reduce-only stop orders (sl2 and the last TP) show on Delta at the right prices
+- [ ] after a partial take profit, they are re-placed for the smaller size
+- [ ] the close leaves no Strata orders behind, and manual orders are untouched
+
 ## Code map
 
 | File | What |
@@ -135,9 +182,12 @@ position. After every close, Strata cancels any leftover orders for the position
 | `strata/futures/plan.py` | `TradePlan`: config, validation, sizing, take-profit split. `Instrument`: exchange rules. |
 | `strata/futures/stops.py` | `TimedStop`: the sl1/sl2/timer rules, pure logic. |
 | `strata/futures/trader.py` | `TradeManager`: runs all trades, the state machine, persistence, CSV, `run()`. |
-| `strata/futures/executors.py` | `PaperExecutor` (simulated fills) and `LiveExecutor` (CoinDCX orders). |
+| `strata/futures/executors.py` | `PaperExecutor` (simulated fills, any exchange) and `LiveExecutor` (CoinDCX orders). |
+| `strata/futures/delta.py` | Delta India: `DeltaClient` (signed REST) and `DeltaLiveExecutor`. |
+| `strata/futures/delta_check.py` | Read-only key check for Delta. |
 | `strata/futures/coindcx_futures.py` | The CoinDCX REST client, with notes on verified API behaviour. |
-| `tests/test_timed_sl.py` | All three stop scenarios, take profits, limits, shorts, restarts, live safety. |
+| `tests/test_timed_sl.py` | All three stop scenarios, take profits, limits, shorts, restarts, live safety, manual-trade guard. |
+| `tests/test_delta.py` | Delta signing, contracts, paper trading, and the live order flow on a fake exchange. |
 | `config/trades.example.yaml` | Template; the live file `config/trades.yaml` exists only on the server. |
 
 ## Extending
