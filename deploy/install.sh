@@ -27,7 +27,12 @@ if [ ! -f .env ]; then
   echo "    created .env from .env.example (paper mode, no keys yet)"
 fi
 chmod 600 .env
-grep -q '^TRADING_MODE=live' .env && echo "    !! .env says TRADING_MODE=live: real orders will be sent" || echo "    mode: paper"
+if grep -Eq '^TRADING_MODE(_[A-Z]+)?=live' .env; then
+  echo "    !! LIVE mode set in .env (real orders will be sent):"
+  grep -E '^TRADING_MODE(_[A-Z]+)?=live' .env | sed 's/^/       /'
+else
+  echo "    mode: paper"
+fi
 
 for example in config/*.example.yaml; do       # trades.yaml, delta_trades.yaml: server-only copies
   live="${example%.example.yaml}.yaml"

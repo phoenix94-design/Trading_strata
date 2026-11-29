@@ -444,3 +444,14 @@ def test_cleanup_cancels_all_when_every_order_is_strata_s():
                                 {"id": "other-pair", "pair": "B-CL_USDT", "side": "buy"}])
     LiveExecutor(client).close(plan, _closed_trade_state(["sl-1"]), 64000)
     assert client.cancelled_all and client.cancelled == []
+
+
+def test_each_exchange_goes_live_on_its_own():
+    from strata.futures.trader import trading_mode
+    assert trading_mode({}, "delta") == "paper"
+    assert trading_mode({"TRADING_MODE": "live"}, "delta") == "live"
+    env = {"TRADING_MODE": "paper", "TRADING_MODE_COINDCX": "live"}
+    assert trading_mode(env, "coindcx") == "live" and trading_mode(env, "delta") == "paper"
+    assert trading_mode({"TRADING_MODE": "live", "TRADING_MODE_DELTA": "paper"}, "delta") == "paper"
+    assert trading_mode({"TRADING_MODE": "LIVE "}, "coindcx") == "live"
+    assert trading_mode({"TRADING_MODE": "yes"}, "coindcx") == "paper"     # anything else is paper

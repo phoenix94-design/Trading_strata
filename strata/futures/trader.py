@@ -434,6 +434,13 @@ EXCHANGES = {
 }
 
 
+def trading_mode(env, exchange):
+    """TRADING_MODE_<EXCHANGE> (e.g. TRADING_MODE_DELTA=live) overrides TRADING_MODE for one exchange,
+    so each exchange goes live on its own. Anything but "live" means paper."""
+    mode = (env.get(f"TRADING_MODE_{exchange.upper()}") or env.get("TRADING_MODE") or "paper").strip().lower()
+    return "live" if mode == "live" else "paper"
+
+
 def build_executor(exchange, cfg, env, mode):
     if exchange == "coindcx":
         from .coindcx_futures import CoinDCXFutures
@@ -462,7 +469,7 @@ def run(root: Path, env: dict, exchange="coindcx"):
         path = root / "config" / x["example"]
         log.warning("config/%s not found; using the example file (copy it to start trading)", x["config"])
     cfg = yaml.safe_load(path.read_text()) or {}
-    mode = env.get("TRADING_MODE", "paper").lower()
+    mode = trading_mode(env, exchange)
     executor = build_executor(exchange, cfg, env, mode)
     raw = cfg.get("trades") or []
     if x["default_margin"]:

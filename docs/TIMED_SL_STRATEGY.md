@@ -148,7 +148,9 @@ position. After every close, Strata cancels any leftover orders for the position
    - [ ] the close leaves no open orders behind
    - [ ] (to close the gap above) whether `create_tpsl` is accepted on a flat position's id before a
          limit entry fills. If it is, sl2 could go on CoinDCX before the fill.
-3. Set `TRADING_MODE=live` in `.env` and run `sudo systemctl restart strata@coindcx_trades`.
+3. Set `TRADING_MODE_COINDCX=live` in `.env` (live for CoinDCX only; `TRADING_MODE_DELTA` does the
+   same for Delta, and plain `TRADING_MODE` applies to both), then run
+   `sudo systemctl restart strata@coindcx_trades`.
 
 ## Delta Exchange India
 
