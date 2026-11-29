@@ -1,0 +1,37 @@
+# Trades on Binance USDⓈ-M Futures for the timed-stop strategy (service: strata@binance_trades).
+# Same rules and fields as config/trades.example.yaml (see docs/TIMED_SL_STRATEGY.md), except:
+#   * pair is a Binance futures symbol: QQQUSDT (Nasdaq 100), BTCUSDT, ETHUSDT ...
+#   * margin is in USDT (margin_currency defaults to USDT)
+#   * quantity = margin x leverage / price, rounded DOWN to the symbol's step (QQQUSDT: 0.01 QQQ)
+#   * the account must be in One-way position mode (Strata never changes it); Strata sets ISOLATED
+#     margin and the leverage on the symbol before each entry
+#   * limit entries must be within Binance's band around the mark price (QQQUSDT: +-3%)
+# This is the EXAMPLE kept in git. The server uses config/binance_trades.yaml (copied by install.sh).
+# Add a trade with a NEW id, then: sudo systemctl restart strata@binance_trades
+
+poll_seconds: 1
+# Which price drives sl1/sl2, the timer and take profits: mark (default) or last_traded.
+# Binance's own stop orders trigger on the same price type (MARK_PRICE / CONTRACT_PRICE).
+price_source: mark
+base_url:                  # blank = https://fapi.binance.com
+
+# Pair guard: blocked symbols are never traded; a non-empty allowed list means only those.
+# Put every symbol you trade by hand on Binance in blocked_pairs.
+blocked_pairs: []
+allowed_pairs: []
+
+trades:
+  # Example (switched off). Long the Nasdaq 100 perp with two take profits and a 10-minute sl1 timer.
+  - id: example-qqq-long
+    enabled: false
+    pair: QQQUSDT
+    side: long
+    entry: market
+    margin: 50               # USDT
+    leverage: 5
+    take_profits:
+      - {price: 665, percent: 50}
+      - {price: 675, percent: 50}
+    sl1: 648
+    sl2: 644
+    sl1_timer_minutes: 10

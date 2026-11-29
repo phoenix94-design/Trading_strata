@@ -3,12 +3,15 @@
 Updated 2026-11-29. Keep this short. Details live in the linked docs.
 
 ## Since 2026-11-29
-- **Delta Exchange India connector** (`strata@delta_trades`) for US stock/index perps (QQQBUSD etc.),
-  built from Delta's docs as quoted by the home server. Paper first; live only on Ishwar's say-so.
-  Keys: `DELTA_API_KEY` / `DELTA_API_SECRET` (whitelisted to the server's static IPv4).
-- **Manual-trade guard** on both exchanges: `blocked_pairs` / `allowed_pairs`, busy pairs refused,
+- **Binance USDⓈ-M connector** (`strata@binance_trades`) for US stock/index perps (QQQUSDT etc.) and
+  crypto, checked against Binance's official Python SDK. Paper first; live only on Ishwar's say-so.
+  Keys: `BINANCE_API_KEY` / `BINANCE_API_SECRET` (restricted to the server's static IPv4, Futures on,
+  no withdrawals). Needs One-way position mode.
+- Delta Exchange India connector: built, then **parked** when Ishwar chose Binance (thin volume).
+- **Manual-trade guard** on every exchange: `blocked_pairs` / `allowed_pairs`, busy pairs refused,
   only Strata's own orders cancelled, and `hands_off` if a position grows by hand.
-- The server now has a static public IPv4 (confirmed 2026-11-24), and the CoinDCX keys are in `.env`
+- **Per-exchange live switch**: `TRADING_MODE_COINDCX`, `TRADING_MODE_BINANCE` (`TRADING_MODE` = all).
+- The server has a static public IPv4 (confirmed 2026-11-24); the CoinDCX keys are in `.env`
   (a read-only call works).
 
 ## Done
@@ -20,11 +23,11 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
 - Earlier simple price-level bot (`strata@coindcx_futures`): idle, paper.
 
 ## Next (in order)
-1. On the server: list every manually traded pair in `blocked_pairs` in `config/trades.yaml` (and
-   `config/delta_trades.yaml`) BEFORE any live mode.
-2. Deploy `strata@delta_trades` in paper mode and run a paper trade on QQQBUSD.
-3. Ishwar adds `DELTA_API_KEY` / `DELTA_API_SECRET` (key whitelisted to the server's IPv4), then
-   run `venv/bin/python -m strata.futures.delta_check QQQBUSD` (read-only).
+1. On the server: list every manually traded pair in `blocked_pairs` in `config/trades.yaml` and
+   `config/binance_trades.yaml` BEFORE any live mode.
+2. Deploy `strata@binance_trades` in paper mode and run a paper trade on QQQUSDT.
+3. Ishwar adds `BINANCE_API_KEY` / `BINANCE_API_SECRET`, then run
+   `venv/bin/python -m strata.futures.binance_check QQQUSDT` (read-only).
 4. First live trades only on Ishwar's say-so: smallest size, low leverage, following the checklists
    in [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md).
 
@@ -36,4 +39,4 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
 
 ## Not possible
 - The CoinDCX app's "Global Futures" (S&P500, NSDQ100, NVDA, pre-IPO) are not in CoinDCX's API.
-  Delta India covers the main ones (QQQBUSD, SPYBUSD, NVDABUSD, ...) through `strata@delta_trades`.
+  Binance covers the main ones (QQQUSDT, ...) through `strata@binance_trades`.

@@ -455,3 +455,14 @@ def test_each_exchange_goes_live_on_its_own():
     assert trading_mode({"TRADING_MODE": "live", "TRADING_MODE_DELTA": "paper"}, "delta") == "paper"
     assert trading_mode({"TRADING_MODE": "LIVE "}, "coindcx") == "live"
     assert trading_mode({"TRADING_MODE": "yes"}, "coindcx") == "paper"     # anything else is paper
+
+
+def test_coindcx_flat_pair_without_a_row_counts_as_closed():
+    from strata.futures.executors import LiveExecutor
+
+    class NoRow:
+        def position_record(self, pair, margin_currency=None):
+            return None                                     # CoinDCX may omit a flat pair entirely
+
+    ex = LiveExecutor(NoRow())
+    assert ex._wait_for(TradePlan(**trade()), lambda q: q == 0, seconds=1) == {"active_pos": 0}

@@ -47,14 +47,15 @@ After any `git pull`, run it again to apply the update.
   and never acts twice on the same candle. On Zerodha it reconciles with holdings, so a GTT that
   fired while the server was down gets recorded.
 
-## Timed-stop trader (main strategy): CoinDCX and Delta Exchange India
+## Timed-stop trader (main strategy): CoinDCX and Binance
 
 Entry at market or limit, one or more take profits (percents adding up to 100%), and a two-level
 stop: touching sl1 starts a timer; sl2, or the timer running out in between, closes the trade; one
 tick back above sl1 resets the timer. Several trades run side by side, and sl2 plus the last take
 profit sit on CoinDCX itself. Trades go in `config/trades.yaml` on the server (not in git; copied from `config/trades.example.yaml`); run it with
-`bash deploy/install.sh coindcx_trades`. The same strategy runs on Delta Exchange India (US stock and
-index perps) with `bash deploy/install.sh delta_trades` and `config/delta_trades.yaml`.
+`bash deploy/install.sh coindcx_trades`. The same strategy runs on Binance USDⓈ-M Futures (US stock and
+index perps such as QQQUSDT, plus crypto) with `bash deploy/install.sh binance_trades` and
+`config/binance_trades.yaml`. A Delta Exchange India connector also exists but is parked.
 Rules, worked example, how to add a trade and the go-live checklist:
 [docs/TIMED_SL_STRATEGY.md](docs/TIMED_SL_STRATEGY.md).
 
@@ -74,7 +75,7 @@ That doubles as your morning "log in to Kite" reminder.
 ## Layout
 
 ```
-main.py                    entry point: --platform coindcx|zerodha|coindcx_futures|coindcx_trades|delta_trades [--once]
+main.py                    entry point: --platform coindcx|zerodha|coindcx_futures|coindcx_trades|binance_trades|delta_trades [--once]
 config/*.yaml              symbols, candle interval, strategy params, risk limits
 strata/engine.py           the loop: reconcile -> stops -> strategy -> orders
 strata/strategies/         strategies (add new ones and register in __init__.py)

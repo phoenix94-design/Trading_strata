@@ -1,4 +1,4 @@
-"""Timed-stop trade manager (services: strata@coindcx_trades, strata@delta_trades).
+"""Timed-stop trade manager (services: strata@coindcx_trades, strata@binance_trades, strata@delta_trades).
 
 The same manager runs on any exchange; the executor (executors.py, delta.py) does the talking.
 Runs every trade in the exchange's config file side by side (one active trade per pair). Each trade goes:
@@ -431,6 +431,9 @@ EXCHANGES = {
                     csv="trades_coindcx_trades.csv", hc="HC_PING_COINDCX_TRADES", default_margin=None),
     "delta": dict(config="delta_trades.yaml", example="delta_trades.example.yaml", state="delta_trades_state.json",
                   csv="trades_delta_trades.csv", hc="HC_PING_DELTA_TRADES", default_margin="USD"),
+    "binance": dict(config="binance_trades.yaml", example="binance_trades.example.yaml",
+                    state="binance_trades_state.json", csv="trades_binance_trades.csv", hc="HC_PING_BINANCE_TRADES",
+                    default_margin="USDT"),
 }
 
 
@@ -454,11 +457,17 @@ def build_executor(exchange, cfg, env, mode):
         client = DeltaClient(env.get("DELTA_API_KEY", ""), env.get("DELTA_API_SECRET", ""),
                              base_url=cfg.get("base_url") or None, price_source=cfg.get("price_source", "mark"))
         return DeltaLiveExecutor(client) if mode == "live" else PaperExecutor(client)
+    if exchange == "binance":
+        from .binance import BinanceClient, BinanceLiveExecutor
+        from .executors import PaperExecutor
+        client = BinanceClient(env.get("BINANCE_API_KEY", ""), env.get("BINANCE_API_SECRET", ""),
+                               base_url=cfg.get("base_url") or None, price_source=cfg.get("price_source", "mark"))
+        return BinanceLiveExecutor(client) if mode == "live" else PaperExecutor(client)
     raise ValueError(f"unknown exchange {exchange!r}")
 
 
 def run(root: Path, env: dict, exchange="coindcx"):
-    """Entry point: main.py --platform coindcx_trades | delta_trades."""
+    """Entry point: main.py --platform coindcx_trades | binance_trades | delta_trades."""
     import yaml
 
     from ..healthcheck import ping

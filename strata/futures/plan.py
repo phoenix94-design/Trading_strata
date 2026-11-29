@@ -71,6 +71,11 @@ class Instrument:
         n = round(price / self.price_tick)
         return round(n * self.price_tick, 10)
 
+    def fmt_qty(self, qty):
+        """Quantity rounded down to the step, as a plain decimal string (no 1e-05 style)."""
+        decimals = max(0, -int(math.floor(math.log10(self.qty_step)))) if self.qty_step < 1 else 0
+        return f"{self.round_qty(qty):.{decimals}f}"
+
     def fmt_price(self, price):
         decimals = max(0, -int(math.floor(math.log10(self.price_tick)))) if self.price_tick < 1 else 0
         return f"{self.round_price(price):.{decimals}f}"

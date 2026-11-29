@@ -1,14 +1,16 @@
-# Timed-stop strategy (CoinDCX and Delta Exchange India futures)
+# Timed-stop strategy (CoinDCX and Binance futures)
 
-Ishwar's main strategy, agreed 2026-11-17. It runs on two exchanges with the same rules and code:
+Ishwar's main strategy, agreed 2026-11-17. The same rules and code run on several exchanges:
 
 | Exchange | Service | Trades file (server-only, not in git) | Example in git |
 |---|---|---|---|
 | CoinDCX (crypto, gold, oil; USDT or ₹ margin) | `strata@coindcx_trades` | `config/trades.yaml` | `config/trades.example.yaml` |
-| Delta Exchange India (US stock/index perps such as QQQBUSD, SPYBUSD, NVDABUSD; USD margin) | `strata@delta_trades` | `config/delta_trades.yaml` | `config/delta_trades.example.yaml` |
+| Binance USDⓈ-M (US stock/index perps such as QQQUSDT, plus crypto; USDT margin) | `strata@binance_trades` | `config/binance_trades.yaml` | `config/binance_trades.example.yaml` |
+| Delta Exchange India (built, **parked**: Ishwar chose Binance on 2026-11-29) | `strata@delta_trades` | `config/delta_trades.yaml` | `config/delta_trades.example.yaml` |
 
 `install.sh` creates the trades files from the examples. This file is the handoff: the rules, how to
-add a trade, how it runs, and how to change it. Delta specifics are in "Delta Exchange India" below.
+add a trade, how it runs, and how to change it. Exchange specifics are in "Binance USDⓈ-M Futures"
+and "Delta Exchange India" below.
 
 ## The rules
 
@@ -99,10 +101,11 @@ Ishwar also trades by hand on the same accounts. Strata protects those trades in
    is non-empty, only those pairs are traded. Put every pair traded by hand in `blocked_pairs`.
 2. **Busy pair refused:** a trade is refused if its pair already has a position or open orders on
    the exchange.
-3. **Only its own orders cancelled:** Strata tracks the ids of the orders it placed (on Delta also
-   a `client_order_id` prefix `st-`) and cancels only those. On CoinDCX the
+3. **Only its own orders cancelled:** Strata tracks the ids of the orders it placed (on Binance and
+   Delta also a client order id prefix `st-`) and cancels only those. On CoinDCX the
    cancel-all-for-position call is used only when every open order on the pair is Strata's.
-   Cancel-all and close-all endpoints are never used.
+   Cancel-all and close-all endpoints are never used. On Binance, stop orders live in a separate
+   "algo order" list, and both lists are checked.
 4. **Hands off if the position grows:** if the exchange position becomes bigger than Strata's own
    size (someone added to it by hand), Strata stops managing it, closes nothing, and sets phase
    `hands_off` with a note. Its exchange stop and take profit may still be on the position, so
@@ -152,9 +155,39 @@ position. After every close, Strata cancels any leftover orders for the position
    same for Delta, and plain `TRADING_MODE` applies to both), then run
    `sudo systemctl restart strata@coindcx_trades`.
 
-## Delta Exchange India
+## Binance USDⓈ-M Futures
 
 Why: the CoinDCX app's "Global Futures" (Nasdaq 100, S&P 500, US stocks) are not in CoinDCX's API.
+Binance lists them as liquid perpetuals: QQQUSDT traded ~$129M in a day (Delta's QQQBUSD: ~$0.3M).
+The API details were checked against Binance's official Python SDK (binance-connector-python).
+
+| Topic | Binance |
+|---|---|
+| Margin | **USDT** (`margin_currency` defaults to USDT in `binance_trades.yaml`; INR/USD are refused). |
+| Size | In the asset itself: QQQUSDT steps of 0.01 QQQ. Quantity = margin × leverage ÷ price, rounded down; e.g. 50 USDT × 5 at 655 = 0.38 QQQ (split 0.19/0.19). Minimum order value 5 USDT. |
+| Account setup | **One-way position mode required.** It is account-wide, so Strata never changes it and refuses to trade in Hedge mode. Strata sets ISOLATED margin and the leverage on the symbol before each entry, and only when the symbol is flat with no orders. |
+| Leverage | Max and maintenance margin come from the account's first leverage bracket (QQQUSDT: 25x, MMR 2%). Without keys (paper), Strata assumes a conservative 20x and 2.5%. |
+| Fees | The account's own rates (`commissionRate`). Without keys: 0.02% maker / 0.05% taker. |
+| Prices | `price_source: mark` (default) or `last_traded`. Stops trigger on the same price type (MARK_PRICE / CONTRACT_PRICE). |
+| Limit entries | Must be within Binance's band around the mark price (QQQUSDT ±3%), checked before sending. |
+| Protection | sl2 = STOP_MARKET and the last take profit = TAKE_PROFIT_MARKET, both reduceOnly algo orders sized to the position, re-placed after every fill and partial take profit. Every exit Strata sends is reduceOnly. |
+| Keys | `BINANCE_API_KEY`, `BINANCE_API_SECRET` in `.env`. Restrict the key to the server's static IPv4, enable Futures, never withdrawals. Strata talks to Binance over IPv4 only. |
+| Live switch | `TRADING_MODE_BINANCE=live` (or `TRADING_MODE=live` for every exchange). |
+| Check keys | `venv/bin/python -m strata.futures.binance_check QQQUSDT` reads the position mode, position, orders, bracket, fees and balance. It never places or cancels anything. |
+
+To confirm on the first live Binance trade (smallest size, low leverage):
+- [ ] `binance_check` shows `signed OK` and "one-way"
+- [ ] entry fills, and the position shows as ISOLATED at the chosen leverage
+- [ ] two reduceOnly stop orders (sl2 and the last TP) show under "TP/SL" or open orders
+- [ ] after a partial take profit, they are re-placed for the smaller size
+- [ ] the close leaves no Strata orders behind, and manual orders are untouched
+
+## Delta Exchange India
+
+Status: built and tested on a fake exchange, but **parked**. Ishwar chose Binance (2026-11-29)
+because Delta's stock perps trade too thinly. Kept for reference; not deployed.
+
+Why it was built: the CoinDCX app's "Global Futures" (Nasdaq 100, S&P 500, US stocks) are not in CoinDCX's API.
 Delta India lists them as perpetuals: QQQBUSD (Nasdaq 100), SPYBUSD, TQQQBUSD, NVDABUSD, AAPLBUSD,
 TSLABUSD, MSFTBUSD, AMZNBUSD, METABUSD, GOOGLBUSD.
 
@@ -185,10 +218,14 @@ To confirm on the first live Delta trade (smallest size, low leverage):
 | `strata/futures/stops.py` | `TimedStop`: the sl1/sl2/timer rules, pure logic. |
 | `strata/futures/trader.py` | `TradeManager`: runs all trades, the state machine, persistence, CSV, `run()`. |
 | `strata/futures/executors.py` | `PaperExecutor` (simulated fills, any exchange) and `LiveExecutor` (CoinDCX orders). |
-| `strata/futures/delta.py` | Delta India: `DeltaClient` (signed REST) and `DeltaLiveExecutor`. |
+| `strata/futures/binance.py` | Binance USDⓈ-M: `BinanceClient` (signed REST) and `BinanceLiveExecutor`. |
+| `strata/futures/binance_check.py` | Read-only key check for Binance. |
+| `strata/futures/net.py` | IPv4-only helper for whitelisted keys. |
+| `strata/futures/delta.py` | Delta India (parked): `DeltaClient` and `DeltaLiveExecutor`. |
 | `strata/futures/delta_check.py` | Read-only key check for Delta. |
 | `strata/futures/coindcx_futures.py` | The CoinDCX REST client, with notes on verified API behaviour. |
 | `tests/test_timed_sl.py` | All three stop scenarios, take profits, limits, shorts, restarts, live safety, manual-trade guard. |
+| `tests/test_binance.py` | Binance signing, rules, paper trading, and the live order flow on a fake exchange. |
 | `tests/test_delta.py` | Delta signing, contracts, paper trading, and the live order flow on a fake exchange. |
 | `config/trades.example.yaml` | Template; the live file `config/trades.yaml` exists only on the server. |
 

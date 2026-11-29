@@ -163,7 +163,7 @@ class LiveExecutor(Executor):
         for _ in range(seconds * 2):
             rec = self._record(plan, fresh=True)
             if predicate(self._signed_qty(rec)):
-                return rec
+                return rec if rec is not None else {"active_pos": 0}   # a flat pair may have no row
             time.sleep(0.5)
         return None
 
