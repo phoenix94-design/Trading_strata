@@ -39,6 +39,7 @@ class Instrument:
     taker_fee_pct: float = 0.059
     mmr: float = DEFAULT_MMR
     max_leverage: float = MAX_LEVERAGE
+    provisional: bool = False       # built from defaults after a failed account lookup: refreshed soon
 
     @classmethod
     def from_api(cls, pair, d):

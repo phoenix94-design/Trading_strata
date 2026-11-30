@@ -167,7 +167,7 @@ The API details were checked against Binance's official Python SDK (binance-conn
 | Size | In the asset itself: QQQUSDT steps of 0.01 QQQ. Quantity = margin × leverage ÷ price, rounded down; e.g. 50 USDT × 5 at 655 = 0.38 QQQ (split 0.19/0.19). Minimum order value 5 USDT. |
 | Account setup | **One-way position mode required.** It is account-wide, so Strata never changes it and refuses to trade in Hedge mode. Strata sets ISOLATED margin and the leverage on the symbol before each entry, and only when the symbol is flat with no orders. |
 | Leverage | Max and maintenance margin come from the account's first leverage bracket (QQQUSDT: 25x, MMR 2%). Without keys (paper), Strata assumes a conservative 20x and 2.5%. |
-| Fees | The account's own rates (`commissionRate`). Without keys: 0.02% maker / 0.05% taker. |
+| Fees | The account's own rates (`commissionRate`). Without keys: 0.02% maker / 0.05% taker. If the lookup fails (for example right after a key is created), the defaults are used and the lookup is retried every minute. The startup log line says whether the keys work. |
 | Prices | `price_source: mark` (default) or `last_traded`. Stops trigger on the same price type (MARK_PRICE / CONTRACT_PRICE). |
 | Limit entries | Must be within Binance's band around the mark price (QQQUSDT ±3%), checked before sending. |
 | Protection | sl2 = STOP_MARKET and the last take profit = TAKE_PROFIT_MARKET, both reduceOnly algo orders sized to the position, re-placed after every fill and partial take profit. Every exit Strata sends is reduceOnly. |
@@ -253,5 +253,7 @@ To confirm on the first live Delta trade (smallest size, low leverage):
 - `positions/exit` closes the whole position. `cancel_all_open_orders_for_position` clears its
   orders.
 - INR margin rate: `POST /api/v1/derivatives/futures/data/conversions` (signed).
-- Not documented, so check on the first live trade: whether create_tpsl orders vanish when the
-  position closes, and whether the exchange stop triggers on the last price or the mark price.
+- Observed live (2026-11-30, a manual trade): when a position is closed, CoinDCX cancels its
+  create_tpsl stop by itself, and no orders are left on the pair. A plain sell for the full size
+  closes a long (one position per pair, netted).
+- Still not documented: whether the exchange stop triggers on the last price or the mark price.

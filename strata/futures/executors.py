@@ -44,9 +44,12 @@ class Executor(ABC):
         return self.client.ticks(pair)
 
     def instrument(self, plan: TradePlan) -> Instrument:
+        """Exchange rules for a pair, cached for an hour; a provisional fallback (e.g. default fees
+        because the account lookup failed) is retried after a minute instead."""
         key = (plan.pair, plan.margin_currency)
         cached = self._inst.get(key)
-        if not cached or time.time() - cached[0] > 3600:
+        ttl = 60 if cached and cached[1].provisional else 3600
+        if not cached or time.time() - cached[0] > ttl:
             cached = (time.time(), self.client.rules(plan.pair, plan.margin_currency))
             self._inst[key] = cached
         return cached[1]

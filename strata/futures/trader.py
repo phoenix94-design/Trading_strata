@@ -491,6 +491,12 @@ def run(root: Path, env: dict, exchange="coindcx"):
     poll = float(cfg.get("poll_seconds", 1))
     log.info("%s timed-stop trader starting in %s mode with %d trade(s) in config", executor.exchange_name,
              mode.upper(), len(plans))
+    check = getattr(executor.client, "startup_check", None)
+    if check:
+        try:
+            log.info("  %s", check())
+        except Exception as e:
+            log.warning("  startup check failed: %s", e)
     if mgr.blocked_pairs or mgr.allowed_pairs:
         log.info("  pair guard: blocked %s, allowed %s", sorted(mgr.blocked_pairs) or "-",
                  sorted(mgr.allowed_pairs) or "all")

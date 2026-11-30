@@ -164,6 +164,7 @@ class BinanceClient:
         lot, tick = f.get("LOT_SIZE", {}), f.get("PRICE_FILTER", {})
         maker, taker = DEFAULT_FEES
         mmr, max_lev = DEFAULT_MMR, DEFAULT_MAX_LEVERAGE
+        provisional = False
         if info.get("maintMarginPercent"):
             mmr = float(info["maintMarginPercent"]) / 100
         if info.get("requiredMarginPercent") and float(info["requiredMarginPercent"]) > 0:
@@ -175,16 +176,28 @@ class BinanceClient:
                 c = self.commission(pair)
                 maker, taker = float(c["makerCommissionRate"]) * 100, float(c["takerCommissionRate"]) * 100
             except Exception as e:
-                log.warning("%s: using default fees/brackets (%s)", pair, e)
+                provisional = True               # retried within a minute (Executor.instrument)
+                log.warning("%s: account fees/leverage bracket unavailable, using defaults for now: %s", pair, e)
         return Instrument(pair=pair, qty_step=float(lot.get("stepSize", 0.001)), min_qty=float(lot.get("minQty", 0.001)),
                           min_notional=float(f.get("MIN_NOTIONAL", {}).get("notional", 0) or 0),
                           price_tick=float(tick.get("tickSize", 0.01)), maker_fee_pct=maker, taker_fee_pct=taker,
-                          mmr=mmr, max_leverage=max_lev)
+                          mmr=mmr, max_leverage=max_lev, provisional=provisional)
 
     def price_band(self, pair):
         """(low, high) multipliers of the mark price that limit orders must stay within."""
         pp = _filters(self.symbol_info(pair)).get("PERCENT_PRICE", {})
         return float(pp.get("multiplierDown", 0) or 0), float(pp.get("multiplierUp", 0) or 0)
+
+    def startup_check(self):
+        """One line for the startup log: do the keys work, and is the account in one-way mode?"""
+        if not self.has_keys:
+            return "no Binance keys in .env: paper trades use default fees (0.02%/0.05%) and brackets"
+        try:
+            if self.hedge_mode():
+                return "Binance keys OK, but the account is in HEDGE mode: entries will be refused"
+            return "Binance keys OK (one-way mode): account fees and leverage brackets will be used"
+        except Exception as e:
+            return f"Binance keys NOT working yet ({e}); default fees/brackets until they do"
 
     # ================= signed =================
     def hedge_mode(self):

@@ -7,6 +7,10 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
   crypto, checked against Binance's official Python SDK. Paper first; live only on Ishwar's say-so.
   Keys: `BINANCE_API_KEY` / `BINANCE_API_SECRET` (restricted to the server's static IPv4, Futures on,
   no withdrawals). Needs One-way position mode.
+- Binance paper-tested on live prices (2026-11-29/30): market and limit entries (the limit filled as
+  maker), TP1/TP2, one-tick timer resets and expiry, longs and shorts on QQQUSDT, SPYUSDT and
+  NVDAUSDT. The key check passes (one-way mode). Ishwar chose to stay in **paper on both exchanges**
+  for now.
 - Delta Exchange India connector: built, then **parked** when Ishwar chose Binance (thin volume).
 - **Manual-trade guard** on every exchange: `blocked_pairs` / `allowed_pairs`, busy pairs refused,
   only Strata's own orders cancelled, and `hands_off` if a position grows by hand.
@@ -32,7 +36,8 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
    in [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md).
 
 ## Later (agreed)
-- Move sl1/sl2 after a take profit: hook `TradeManager.on_take_profit()`.
+- Move sl1/sl2 after a take profit (e.g. stop to entry after TP1): hook `TradeManager.on_take_profit()`.
+  Waiting on Ishwar's decision; the paper SPY short showed why: +0.45 at TP1, then -0.33 on the rest.
 - Telegram alerts.
 - Alert (Healthchecks fail ping) when private API calls keep failing, e.g. after an IP change.
 - Futures websocket instead of polling `/data/trades`.

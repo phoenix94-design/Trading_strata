@@ -108,7 +108,7 @@ class FakeBinance(BinanceClient):
                 {"bracket": 1, "initialLeverage": 25, "notionalCap": 150000, "notionalFloor": 0,
                  "maintMarginRatio": 0.02}]}]
         if path == "/fapi/v1/commissionRate":
-            return {"symbol": "QQQUSDT", "makerCommissionRate": "0.0002", "takerCommissionRate": "0.0005"}
+            return {"symbol": "QQQUSDT", "makerCommissionRate": "0.0000", "takerCommissionRate": "0.0004"}
         raise AssertionError(f"unexpected call {method} {path}")
 
     def sent(self, path, method="POST"):
@@ -176,7 +176,7 @@ def test_rules_use_the_account_bracket_and_fees_when_keys_exist():
     inst = FakeBinance().rules("QQQUSDT")
     assert (inst.qty_step, inst.min_qty, inst.min_notional, inst.price_tick) == (0.01, 0.01, 5.0, 0.01)
     assert inst.max_leverage == 25 and inst.mmr == 0.02                    # bracket 1, not bracket 2
-    assert inst.maker_fee_pct == pytest.approx(0.02) and inst.taker_fee_pct == pytest.approx(0.05)
+    assert inst.maker_fee_pct == 0 and inst.taker_fee_pct == pytest.approx(0.04)      # the account's own rates
 
 
 def test_rules_without_keys_are_conservative():
@@ -319,3 +319,32 @@ def test_limit_entry_filling_in_pieces_resizes_the_stops(tmp_path):
 def test_binance_has_its_own_live_switch():
     env = {"TRADING_MODE": "paper", "TRADING_MODE_BINANCE": "live"}
     assert trading_mode(env, "binance") == "live" and trading_mode(env, "coindcx") == "paper"
+
+
+def test_failed_fee_lookup_is_retried_within_a_minute(monkeypatch):
+    client = FakeBinance()
+    real = client.request
+
+    def flaky(method, path, params=None, signed=False):
+        if path == "/fapi/v1/commissionRate" and client.flaky:
+            raise BinanceError("Invalid API-key, IP, or permissions for action.", code=-2015)
+        return real(method, path, params, signed)
+    client.flaky, client.request = True, flaky
+    ex = BinanceLiveExecutor(client)
+    plan = TradePlan(**qqq_trade())
+    now = [1_000_000.0]
+    monkeypatch.setattr("strata.futures.executors.time.time", lambda: now[0])
+    first = ex.instrument(plan)
+    assert first.provisional and first.taker_fee_pct == 0.05            # defaults while the key isn't working
+    client.flaky = False
+    now[0] += 30
+    assert ex.instrument(plan) is first                                 # still cached for now
+    now[0] += 31
+    second = ex.instrument(plan)
+    assert not second.provisional and second.taker_fee_pct == pytest.approx(0.04) and second.mmr == 0.02
+
+
+def test_startup_check_reports_the_key_state():
+    assert "no Binance keys" in FakeBinance(keys=False).startup_check()
+    assert "one-way" in FakeBinance().startup_check()
+    assert "HEDGE" in FakeBinance(hedge=True).startup_check()
