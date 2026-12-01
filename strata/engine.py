@@ -5,12 +5,14 @@ import time
 from datetime import datetime, time as dtime
 
 from . import strategies
+from .accounts import platform_key
 from .healthcheck import ping
 from .risk import daily_loss_hit, kill_switch_on, position_size
 from .state import load_json, save_json
 
 log = logging.getLogger("strata")
 NSE_OPEN, NSE_CLOSE = dtime(9, 15), dtime(15, 30)
+NSE_BROKERS = ("zerodha", "angelone")          # every account of these keeps NSE hours (zerodha-2 too)
 
 
 class Engine:
@@ -21,11 +23,12 @@ class Engine:
         self.interval = settings.cfg["interval"]
         self.state_path = settings.state_dir / f"engine_{settings.platform}.json"
         self.state = load_json(self.state_path, {"last_candle": {}, "day": "", "day_start_equity": 0})
-        self.hc_url = settings.env.get(f"HC_PING_{settings.platform.upper()}")
+        self.hc_url = settings.env.get(f"HC_PING_{platform_key(settings.platform)}")
 
     # ---------- helpers ----------
     def market_open(self, now=None):
-        if self.s.platform != "zerodha":
+        broker = getattr(self.s, "broker", "") or self.s.platform.partition("-")[0]
+        if broker not in NSE_BROKERS:
             return True                            # crypto: 24/7
         now = now or datetime.now()
         return now.weekday() < 5 and NSE_OPEN <= now.time() <= NSE_CLOSE
@@ -50,9 +53,12 @@ class Engine:
     def tick(self):
         if not self.market_open():
             return "market closed"
-        if hasattr(self.broker, "ready") and not self.broker.ready():
-            ping(self.hc_url, "fail", "Kite access token missing: run python -m strata.zerodha_login")
-            return "waiting for Kite login"
+        # Brokers with a daily login (Zerodha, Angel One) say whether today's session exists. In paper
+        # mode the prices still come from the broker, so the same check applies.
+        login = self.data if hasattr(self.data, "ready") else self.broker
+        if hasattr(login, "ready") and not login.ready():
+            ping(self.hc_url, "fail", getattr(login, "login_hint", "broker login missing"))
+            return "waiting for login"
 
         positions_before = self.broker.positions()
         for sym, price in self.broker.sync():
@@ -119,7 +125,7 @@ class Engine:
             try:
                 status = self.tick()
                 log.debug(status)
-                if status != "waiting for Kite login":
+                if status != "waiting for login":
                     ping(self.hc_url)              # only after a loop that completed
             except Exception as e:
                 log.exception("loop failed")

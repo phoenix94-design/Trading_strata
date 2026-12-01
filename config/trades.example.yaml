@@ -29,7 +29,7 @@ poll_seconds: 1
 # Put every pair you trade by hand in blocked_pairs. Strata also refuses any pair that already has a
 # position or open orders, only ever cancels its own orders, and stops touching a position that grows
 # beyond its own size.
-blocked_pairs: []          # e.g. [B-CL_USDT]
+blocked_pairs: []          # e.g. [B-ETH_USDT]
 allowed_pairs: []          # empty = any pair not blocked
 notification: email_notification   # CoinDCX's own email on each order: no_notification / email_notification
 inr_per_usdt:                      # paper mode only: fixed INR per USDT rate (blank = spot price; live asks CoinDCX)

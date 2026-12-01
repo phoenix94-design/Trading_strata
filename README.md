@@ -14,7 +14,7 @@ after a crash, and keeps API keys in `.env`, never in the code.
 ssh ishwar@homeserver
 git clone https://github.com/phoenix94-design/Trading_strata.git ~/strata
 cd ~/strata
-bash deploy/install.sh coindcx            # add "zerodha" once Kite keys are in .env
+bash deploy/install.sh coindcx            # add zerodha / zerodha-2 / angelone once their keys are in .env
 journalctl -u 'strata@*' -f               # watch it work (Ctrl+C to stop watching)
 ```
 
@@ -30,7 +30,8 @@ After any `git pull`, run it again to apply the update.
 | Trade history | `column -s, -t < logs/trades_coindcx.csv` |
 | Stop all new entries (open trades keep their stops) | `touch state/KILL` (`rm state/KILL` to resume) |
 | Stop a platform completely | `sudo systemctl stop strata@coindcx` |
-| Zerodha morning login (tokens expire ~6 AM daily) | `venv/bin/python -m strata.zerodha_login` |
+| Zerodha morning login (tokens are flushed daily) | `venv/bin/python -m strata.zerodha_login` (second account: `... zerodha_login 2`) |
+| Angel One login (manual mode, or to test automatic) | `venv/bin/python -m strata.angel_login` |
 | Backtest | `venv/bin/python -m strata.backtest --platform coindcx --symbol I-BTC_INR --candles 1000` |
 
 ## How it trades
@@ -65,6 +66,13 @@ Set an entry price, take profit and stop loss in `config/coindcx_futures.yaml`. 
 and acts on them, with TP/SL held on CoinDCX. Run it with `bash deploy/install.sh coindcx_futures`.
 Full handoff, including the live checklist: [docs/COINDCX_FUTURES.md](docs/COINDCX_FUTURES.md).
 
+## Indian brokers: Zerodha (several accounts) and Angel One
+
+Each account is its own service: `strata@zerodha`, `strata@zerodha-2`, `strata@angelone`. Keys use the
+account suffix (`KITE_API_KEY_2`), Zerodha needs a manual login each trading morning, and Angel One can
+log in by itself with the MPIN + TOTP secret, or by hand. Setup, the secrets that live on the server,
+and the static-IP rules: [docs/INDIAN_BROKERS.md](docs/INDIAN_BROKERS.md).
+
 ## Healthchecks (Phase 6)
 
 Put one ping URL per platform in `.env` (`HC_PING_COINDCX=https://hc-ping.com/...`). Strata pings
@@ -75,11 +83,12 @@ That doubles as your morning "log in to Kite" reminder.
 ## Layout
 
 ```
-main.py                    entry point: --platform coindcx|zerodha|coindcx_futures|coindcx_trades|binance_trades|delta_trades [--once]
+main.py                    entry point: --platform zerodha[-<account>]|angelone[-<account>]|coindcx|coindcx_futures|coindcx_trades|binance_trades|delta_trades [--once]
 config/*.yaml              symbols, candle interval, strategy params, risk limits
 strata/engine.py           the loop: reconcile -> stops -> strategy -> orders
 strata/strategies/         strategies (add new ones and register in __init__.py)
-strata/brokers/            paper, coindcx, zerodha
+strata/brokers/            paper, coindcx, zerodha, angelone
+strata/accounts.py         several accounts per broker (zerodha-2: KITE_API_KEY_2, zerodha_token_2.json, ...)
 strata/risk.py             position sizing, daily loss limit, kill switch
 strata/backtest.py         offline testing
 strata/futures/            CoinDCX futures: client, timed-stop trader, price-level bot

@@ -18,6 +18,11 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
 - The server has a static public IPv4 (confirmed 2026-11-24); the CoinDCX keys are in `.env`
   (a read-only call works).
 
+## Since 2026-12-01
+- **Zerodha, several accounts** (`strata@zerodha`, `strata@zerodha-2`) and an **Angel One SmartAPI**
+  connector (`strata@angelone`), both on the equity engine, paper first:
+  [INDIAN_BROKERS.md](INDIAN_BROKERS.md). The keys aren't on the server yet.
+
 ## Done
 - Phase 5 on the home server: Strata installed as systemd services, all in **paper mode**.
 - **Timed-stop trader** on CoinDCX (`strata@coindcx_trades`, [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md)),

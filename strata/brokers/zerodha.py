@@ -1,15 +1,20 @@
-"""Zerodha Kite Connect: NSE cash-market delivery (CNC), long only.
+"""Zerodha Kite Connect: NSE cash-market delivery (CNC), long only. Several accounts are supported
+(platform zerodha, zerodha-2, ...; see strata/accounts.py).
 
-* Access tokens expire every morning (~6 AM). Run `venv/bin/python -m strata.zerodha_login`
-  once a trading day; Strata waits (and pings nothing) until a valid token exists.
+* Access tokens are flushed every morning. Log in once a trading day, AFTER the morning flush:
+  `venv/bin/python -m strata.zerodha_login [account]`. Zerodha does not allow automating this login.
+  Strata waits (and sends a Healthchecks "fail" ping as a reminder) until a valid token exists, and
+  drops a token the moment Kite rejects it, so a stale one is noticed at once.
 * After every buy Strata places a GTT stop-loss at Zerodha. A GTT lives on Zerodha's
   servers for up to a year, so the stop still works if the home server or internet is down.
 * Live orders need the static IP registered with Kite (plan Phase 5, step 5).
 """
+import logging
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from ..accounts import env_value, file_suffix
 from ..models import Candle, Position
 from ..state import load_json, save_json
 from .base import Broker, MarketData
@@ -17,16 +22,45 @@ from .base import Broker, MarketData
 INTERVALS = {"5m": "5minute", "15m": "15minute", "30m": "30minute", "1h": "60minute", "1d": "day"}
 INTERVAL_DAYS = {"5m": 1 / 75, "15m": 1 / 25, "30m": 1 / 12, "1h": 1 / 6, "1d": 1.5}   # calendar days per candle, roughly
 STOP_LIMIT_BUFFER = 0.01   # GTT sells with a limit 1% under the trigger so it fills in a fast drop
+log = logging.getLogger("strata")
+
+
+def token_path(state_dir, account=""):
+    return Path(state_dir) / f"zerodha_token{file_suffix(account)}.json"
+
+
+class _TokenGuard:
+    """Wraps KiteConnect: if Kite says the token is invalid, forget it (until the next login)."""
+
+    def __init__(self, kite, on_expired):
+        self._kite, self._on_expired = kite, on_expired
+
+    def __getattr__(self, name):
+        attr = getattr(self._kite, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            from kiteconnect.exceptions import TokenException
+            try:
+                return attr(*a, **kw)
+            except TokenException:
+                self._on_expired()
+                raise
+        return call
 
 
 class Zerodha(MarketData, Broker):
     def __init__(self, settings, state_dir):
         from kiteconnect import KiteConnect
         self.kc_cls = KiteConnect
-        self.api_key = settings.env.get("KITE_API_KEY", "")
+        self.account = getattr(settings, "account", "")
+        self.api_key = env_value(settings.env, "KITE_API_KEY", self.account)
         self.exchange = settings.cfg.get("exchange", "NSE")
-        self.token_path = Path(state_dir) / "zerodha_token.json"
-        self.pos_path = Path(state_dir) / "live_zerodha.json"
+        self.token_path = token_path(state_dir, self.account)
+        self.pos_path = Path(state_dir) / f"live_zerodha{file_suffix(self.account)}.json"
+        self.login_hint = (f"Zerodha login needed{' for account ' + self.account if self.account else ''}: "
+                           f"run venv/bin/python -m strata.zerodha_login {self.account}".rstrip())
         self.kite = None
         self._tokens = None
 
@@ -41,10 +75,17 @@ class Zerodha(MarketData, Broker):
             self.kite.set_access_token(tok["access_token"])
         return True
 
+    def _expired(self):
+        """Kite rejected the token (flushed overnight, or logged out): drop it so ready() says so."""
+        log.warning("Zerodha%s rejected the access token; log in again", f" account {self.account}" if self.account else "")
+        if self.token_path.exists():
+            self.token_path.replace(self.token_path.with_suffix(".expired"))
+        self.kite = None
+
     def _k(self):
         if not self.ready():
-            raise RuntimeError("no Kite access token for today: run `venv/bin/python -m strata.zerodha_login`")
-        return self.kite
+            raise RuntimeError(self.login_hint)
+        return _TokenGuard(self.kite, self._expired)
 
     def _token(self, symbol):
         if self._tokens is None:
