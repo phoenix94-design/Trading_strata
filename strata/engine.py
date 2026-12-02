@@ -1,8 +1,16 @@
-"""One loop = reconcile, enforce stops, then let the strategy act on each newly closed candle."""
+"""One loop = reconcile, enforce stops, then let the strategy act on each newly closed candle.
+
+Candles are fetched only when a new one should have closed (about once an hour per symbol for 1h
+candles), not on every loop: broker history APIs are rate-limited (Angel One refused most calls
+when asked every minute). Errors are logged as one line per symbol, and repeats are summarised.
+"""
 import csv
 import logging
+import math
 import time
 from datetime import datetime, time as dtime
+
+import requests
 
 from . import strategies
 from .accounts import platform_key
@@ -13,6 +21,27 @@ from .state import load_json, save_json
 log = logging.getLogger("strata")
 NSE_OPEN, NSE_CLOSE = dtime(9, 15), dtime(15, 30)
 NSE_BROKERS = ("zerodha", "angelone")          # every account of these keeps NSE hours (zerodha-2 too)
+INTERVAL_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400}
+CANDLE_GRACE = 20            # seconds after a candle closes before asking for it (brokers publish late)
+LATE_WINDOW = 300            # if the candle that just closed isn't there yet, retry for up to 5 minutes
+RETRY_SOON = 60
+DAILY_RECHECK = 1800         # 1d candles: look again every 30 minutes
+REPEAT_WINDOW = 600          # the same error for a symbol is logged once per 10 minutes
+LOGIN_WARN_EVERY = 1800      # "login needed" is logged every 30 minutes while it lasts
+
+
+def _expected_errors():
+    """Broker/network failures: logged as one line. Anything else also gets its traceback (a bug)."""
+    kinds = [RuntimeError, OSError, requests.RequestException]
+    try:
+        from kiteconnect.exceptions import KiteException
+        kinds.append(KiteException)
+    except ImportError:
+        pass
+    return tuple(kinds)
+
+
+EXPECTED_ERRORS = _expected_errors()
 
 
 class Engine:
@@ -24,6 +53,42 @@ class Engine:
         self.state_path = settings.state_dir / f"engine_{settings.platform}.json"
         self.state = load_json(self.state_path, {"last_candle": {}, "day": "", "day_start_equity": 0})
         self.hc_url = settings.env.get(f"HC_PING_{platform_key(settings.platform)}")
+        self._next_fetch = {}          # symbol -> unix time when its next candle should be ready
+        self._errors = {}              # symbol -> (message, first logged at, repeats since)
+        self._login_warned = 0.0
+
+    def next_fetch_time(self, last_ts, now):
+        """When to ask for candles again: just after the candle that is forming now has closed.
+        If the candle that closed a moment ago is missing (published late, or the session just
+        opened), look again each minute for a few minutes first."""
+        step = INTERVAL_SECONDS.get(self.interval)
+        if not step or last_ts is None:
+            return now + DAILY_RECHECK
+        # candles sit on a fixed grid (NSE: 9:15 + k*step, which also lines up across nights)
+        boundary = last_ts + math.floor((now - last_ts) / step + 1) * step     # close of the forming candle
+        last_close = boundary - step
+        if last_ts < last_close - step and now - last_close < LATE_WINDOW:
+            return now + RETRY_SOON
+        return boundary + CANDLE_GRACE
+
+    def report(self, symbol, error):
+        """One log line per failure; the same error again within REPEAT_WINDOW is only counted."""
+        msg = f"{type(error).__name__}: {error}"
+        now = time.time()
+        last = self._errors.get(symbol)
+        if last and last[0] == msg and now - last[1] < REPEAT_WINDOW:
+            self._errors[symbol] = (msg, last[1], last[2] + 1)
+            return
+        repeats = f" (and {last[2]} more like it in the last {REPEAT_WINDOW // 60} min)" if last and last[2] else ""
+        if isinstance(error, EXPECTED_ERRORS):
+            log.warning("%s: %s%s", symbol, msg, repeats)
+        else:
+            log.error("%s: unexpected %s%s", symbol, msg, repeats, exc_info=error)
+        self._errors[symbol] = (msg, now, 0)
+
+    def recovered(self, symbol):
+        if self._errors.pop(symbol, None):
+            log.info("%s: working again", symbol)
 
     # ---------- helpers ----------
     def market_open(self, now=None):
@@ -57,8 +122,13 @@ class Engine:
         # mode the prices still come from the broker, so the same check applies.
         login = self.data if hasattr(self.data, "ready") else self.broker
         if hasattr(login, "ready") and not login.ready():
-            ping(self.hc_url, "fail", getattr(login, "login_hint", "broker login missing"))
+            hint = getattr(login, "login_hint", "broker login missing")
+            if time.time() - self._login_warned >= LOGIN_WARN_EVERY:
+                log.warning("%s (market is open, nothing is traded until then)", hint)
+                self._login_warned = time.time()
+            ping(self.hc_url, "fail", hint)
             return "waiting for login"
+        self._login_warned = 0.0
 
         positions_before = self.broker.positions()
         for sym, price in self.broker.sync():
@@ -81,13 +151,18 @@ class Engine:
         for symbol in self.s.symbols:
             try:
                 self.handle(symbol, equity, blocked)
-            except Exception:
-                log.exception("error on %s", symbol)
+                self.recovered(symbol)
+            except Exception as e:
+                self.report(symbol, e)
         save_json(self.state_path, self.state)
         return f"ok equity={equity:.2f}" + (f" [entries blocked: {blocked}]" if blocked else "")
 
     def handle(self, symbol, equity, blocked):
+        now = time.time()
+        if now < self._next_fetch.get(symbol, 0):
+            return                                  # the next candle can't have closed yet
         candles = self.data.candles(symbol, self.interval, self.strategy.warmup + 50)
+        self._next_fetch[symbol] = self.next_fetch_time(candles[-1].ts if candles else None, now)
         if not candles or self.state["last_candle"].get(symbol) == candles[-1].ts:
             return                                  # nothing new closed yet
         pos = self.broker.positions().get(symbol)

@@ -161,3 +161,90 @@ def test_every_nse_account_keeps_market_hours(tmp_path):
         eng = Engine(s, None, None)
         assert eng.market_open(monday_10am)
         assert eng.market_open(sunday) == (broker == "coindcx")        # NSE accounts are closed on Sunday
+
+
+# ---------------- candle schedule, error logging, login reminder ----------------
+def _engine(tmp_path, data=None, interval="1h"):
+    from strata.brokers.paper import PaperBroker
+    from strata.config import Settings
+    from strata.engine import Engine
+    from strata.risk import RiskConfig
+    s = Settings("angelone", "paper", {"strategy": {"name": "ema_trend"}, "interval": interval}, {}, RiskConfig(),
+                 tmp_path, tmp_path, 100000, ["NIFTYBEES", "BANKBEES"], "angelone", "")
+    return Engine(s, PaperBroker("angelone", data, tmp_path, 100000) if data else None, data)
+
+
+def test_candles_are_asked_for_only_when_one_has_closed(tmp_path):
+    eng = _engine(tmp_path)
+    t = lambda h, m=0, s=0, d=2: datetime(2026, 12, d, h, m, s).timestamp()
+    # last closed candle opened 10:15; the one forming now (11:15) closes at 12:15
+    assert eng.next_fetch_time(t(10, 15), t(11, 16)) == t(12, 15, 20)
+    # the 10:15 candle is late at 11:15:20: look again each minute for a few minutes
+    assert eng.next_fetch_time(t(9, 15), t(11, 15, 20)) == t(11, 16, 20)
+    assert eng.next_fetch_time(t(9, 15), t(11, 21)) == t(12, 15, 20)              # then wait for the next one
+    # morning: yesterday's 15:15 candle is the last one; check briefly after the open, then at 10:15
+    assert eng.next_fetch_time(t(15, 15, d=1), t(9, 16)) == t(9, 17)
+    assert eng.next_fetch_time(t(15, 15, d=1), t(9, 21)) == t(10, 15, 20)
+    assert _engine(tmp_path, interval="1d").next_fetch_time(t(0, 0), t(11, 0)) == t(11, 30)
+
+
+def test_engine_skips_the_candle_call_until_it_is_due(tmp_path, monkeypatch):
+    from strata.models import Candle
+    calls = []
+
+    class Data:
+        def candles(self, symbol, interval, limit):
+            calls.append(symbol)
+            return [Candle(int(datetime(2026, 12, 2, 10, 15).timestamp()), 1, 1, 1, 1)]
+
+        def last_price(self, symbol):
+            return 1.0
+
+    eng = _engine(tmp_path, Data())
+    monkeypatch.setattr("strata.engine.time.time", lambda: datetime(2026, 12, 2, 11, 16).timestamp())
+    eng.market_open = lambda now=None: True
+    eng.tick()
+    eng.tick()                                                       # a minute later in the loop: no new calls
+    assert calls == ["NIFTYBEES", "BANKBEES"]
+    monkeypatch.setattr("strata.engine.time.time", lambda: datetime(2026, 12, 2, 12, 15, 21).timestamp())
+    eng.tick()
+    assert calls == ["NIFTYBEES", "BANKBEES", "NIFTYBEES", "BANKBEES"]
+
+
+def test_repeated_broker_errors_are_one_line_each_ten_minutes(tmp_path, caplog, monkeypatch):
+    from strata.brokers.angelone import AngelRateLimit
+    eng = _engine(tmp_path)
+    now = [1_000_000.0]
+    monkeypatch.setattr("strata.engine.time.time", lambda: now[0])
+    with caplog.at_level("WARNING", logger="strata"):
+        for _ in range(5):
+            eng.report("NIFTYBEES", AngelRateLimit("Angel One candles: rate limit"))
+            now[0] += 60
+        now[0] += 600
+        eng.report("NIFTYBEES", AngelRateLimit("Angel One candles: rate limit"))
+    lines = [r for r in caplog.records if r.name == "strata"]
+    assert len(lines) == 2 and lines[0].exc_info is None                     # no traceback for broker errors
+    assert "4 more like it" in lines[1].getMessage()
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="strata"):
+        eng.report("BANKBEES", KeyError("ltp"))                              # a bug: keep the traceback
+    assert caplog.records[0].exc_info is not None
+
+
+def test_missing_login_is_logged_every_half_hour(tmp_path, caplog, monkeypatch):
+    class NeedsLogin:
+        login_hint = "Zerodha login needed: run venv/bin/python -m strata.zerodha_login"
+
+        def ready(self):
+            return False
+
+    eng = _engine(tmp_path, NeedsLogin())
+    eng.market_open = lambda now=None: True
+    now = [1_000_000.0]
+    monkeypatch.setattr("strata.engine.time.time", lambda: now[0])
+    with caplog.at_level("WARNING", logger="strata"):
+        for _ in range(31):
+            eng.tick()
+            now[0] += 60
+    warnings = [r.getMessage() for r in caplog.records if "login needed" in r.getMessage()]
+    assert len(warnings) == 2 and "strata.zerodha_login" in warnings[0]

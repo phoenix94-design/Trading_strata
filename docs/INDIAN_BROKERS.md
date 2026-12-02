@@ -104,6 +104,20 @@ For Ishwar's three accounts:
 **Deploy (paper):** `bash deploy/install.sh zerodha zerodha-2 angelone`. Paper mode still needs the
 daily login, because prices come from the broker.
 
+## Rate limits (seen on the first paper day, 2026-12-02)
+
+Angel One refused 85 of 89 history (candle) calls with HTTP 403 "Access denied because of exceeding
+access rate", although Strata asked only twice a minute. Angel One's stated limit for getCandleData is
+3 per second and 180 per minute, but its forum has several reports of the same refusal far below that.
+Strata now:
+- asks for candles only when a new one should have closed (once an hour per symbol for 1h candles,
+  plus a few one-minute retries just after a close if the candle is late)
+- keeps Angel One calls at least 0.35 s apart, and history/search calls at least 1 s apart
+- after a rate-limit refusal, sends nothing to Angel One for 60 s, then 120, 240... up to 15 min
+  (reset by the next normal answer); a rate limit no longer looks like a lost session
+- logs one line per failure, summarising repeats every 10 minutes, instead of a traceback each minute
+- logs "login needed" every 30 minutes during market hours while a Zerodha/Angel One login is missing
+
 ## Verified vs to confirm
 
 - Angel One routes, headers and login body come from the official SDK (angel-one/smartapi-python).

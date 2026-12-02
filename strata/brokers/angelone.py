@@ -56,6 +56,10 @@ INTERVAL_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
 INTERVAL_DAYS = {"5m": 1 / 75, "15m": 1 / 25, "30m": 1 / 12, "1h": 1 / 6, "1d": 1.5}
 STOP_LIMIT_BUFFER = 0.01        # GTT sells with a limit 1% under the trigger so it fills in a fast drop
 SESSION_ERRORS = {"AG8001", "AG8002", "AG8003", "AB8050", "AB8051", "AB1010"}   # invalid / expired session
+RATE_ERRORS = {"AB1021"}                                   # "Too many requests"
+MIN_GAP = 0.35                  # seconds between any two calls
+ROUTE_GAP = {"candles": 1.0, "search": 1.0}   # history/search: official limit 3/s, but 403s come much sooner
+RATE_BACKOFF = (60, 900)        # after a rate-limit refusal pause 60 s, doubling up to 15 min
 AUTO_LOGIN_BACKOFF = 15 * 60    # after a failed automatic login, wait before trying again
 AUTO_LOGIN_MAX_FAILS = 3        # then stop trying until restart: repeated wrong MPINs can lock the account
 
@@ -64,6 +68,10 @@ class AngelError(RuntimeError):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+
+class AngelRateLimit(AngelError):
+    """Angel One said "Access denied because of exceeding access rate": back off, don't retry at once."""
 
 
 def token_path(state_dir, account=""):
@@ -102,6 +110,8 @@ class AngelOne(MarketData, Broker):
         self._local = _local_ip()
         self._symbols = load_json(self.sym_path, {})
         self._auto_fails, self._auto_next = 0, 0.0
+        self._last_any, self._last_route = 0.0, {}
+        self._cooldown, self._cooldown_until = 0, 0.0
 
     @property
     def auto_login(self):
@@ -124,23 +134,45 @@ class AngelOne(MarketData, Broker):
             h["Authorization"] = f"Bearer {self._jwt}"
         return h
 
+    def _throttle(self, route):
+        now = time.time()
+        wait = max(self._last_any + MIN_GAP - now, self._last_route.get(route, 0) + ROUTE_GAP.get(route, 0) - now)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_any = self._last_route[route] = time.time()
+
+    def _rate_limited(self, route, why):
+        self._cooldown = min(max(RATE_BACKOFF[0], self._cooldown * 2), RATE_BACKOFF[1])
+        self._cooldown_until = time.time() + self._cooldown
+        return AngelRateLimit(f"Angel One {route}: {why}; pausing Angel One requests for {self._cooldown} s")
+
     def request(self, method, route, body=None, auth=True):
         if not self.api_key:
             raise AngelError(f"{env_name('ANGEL_API_KEY', self.account)} missing in .env")
+        left = self._cooldown_until - time.time()
+        if left > 0 and route != "login":
+            raise AngelRateLimit(f"Angel One rate limit: not asking again for another {left:.0f} s")
         if auth and not self._jwt and not self.ready():
             raise AngelError(self.login_hint)
+        self._throttle(route)
         r = self.http.request(method, BASE + ROUTES[route], headers=self.headers(auth), timeout=15,
                               data=json.dumps(body) if body is not None else None)
+        text = r.text or ""
+        if r.status_code == 429 or "exceeding access rate" in text.lower():
+            raise self._rate_limited(route, f"rate limit (HTTP {r.status_code})")
         try:
             data = r.json()
         except ValueError:
-            raise AngelError(f"Angel One {route} -> HTTP {r.status_code}: {r.text[:200]}")
+            raise AngelError(f"Angel One {route} -> HTTP {r.status_code}: {text[:200]}") from None
         code = data.get("errorcode") or data.get("errorCode")
-        if auth and (r.status_code in (401, 403) or code in SESSION_ERRORS):
+        if code in RATE_ERRORS:
+            raise self._rate_limited(route, f"{code} {data.get('message')}")
+        if auth and (r.status_code == 401 or code in SESSION_ERRORS):
             self._expired()
             raise AngelError(f"Angel One session rejected ({code or r.status_code}); log in again", code)
         if r.status_code >= 400 or data.get("status") is False or data.get("success") is False:
-            raise AngelError(f"Angel One {route} -> {code}: {data.get('message')}", code)
+            raise AngelError(f"Angel One {route} -> {code or r.status_code}: {data.get('message')}", code)
+        self._cooldown = 0                       # a normal answer: the next refusal starts at 60 s again
         return data.get("data")
 
     # ================= session =================

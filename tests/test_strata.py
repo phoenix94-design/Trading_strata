@@ -71,6 +71,7 @@ def test_engine_paper_end_to_end(tmp_path: Path):
     data = FakeData(wave())
     broker = PaperBroker("coindcx", data, tmp_path, 100000)
     eng = Engine(s, broker, data)
+    eng.next_fetch_time = lambda last_ts, now: 0          # synthetic 1970 candles: fetch on every tick
     for n in range(260, 900):
         data.n = n
         eng.tick()
@@ -78,6 +79,7 @@ def test_engine_paper_end_to_end(tmp_path: Path):
     assert len(trades) > 2                                # header + buys/sells happened
     # restart safety: a fresh engine on the same state does not re-trade the same candle
     eng2 = Engine(s, PaperBroker("coindcx", data, tmp_path, 100000), data)
+    eng2.next_fetch_time = lambda last_ts, now: 0
     before = len(trades)
     eng2.tick()
     assert len((tmp_path / "trades_coindcx.csv").read_text().splitlines()) == before
@@ -89,6 +91,7 @@ def test_kill_switch_blocks_entries(tmp_path: Path):
                  RiskConfig(), tmp_path, tmp_path, 100000, ["X"])
     data = FakeData(wave())
     eng = Engine(s, PaperBroker("coindcx", data, tmp_path, 100000), data)
+    eng.next_fetch_time = lambda last_ts, now: 0
     for n in range(260, 900):
         data.n = n
         eng.tick()

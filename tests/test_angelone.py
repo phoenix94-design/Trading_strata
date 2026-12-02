@@ -193,3 +193,53 @@ def test_sync_drops_positions_sold_while_away(tmp_path, monkeypatch):
     assert a.sync() == []
     a.http.holdings = []                                     # the GTT fired overnight
     assert a.sync() == [("NIFTYBEES", 280.5)] and a.positions() == {}
+
+
+# ---------------- rate limits ----------------
+class RateLimitedAngel(FakeAngel):
+    def __init__(self):
+        super().__init__()
+        self.limited = True
+
+    def request(self, method, url, headers=None, timeout=None, data=None):
+        if self.limited and url.endswith(ao.ROUTES["rms"]):
+            self.calls.append(("rms", headers, None))
+            r = Resp({}, 403)
+            r.text = "Access denied because of exceeding access rate"
+            return r
+        return super().request(method, url, headers, timeout, data)
+
+
+def test_rate_limit_pauses_requests_and_keeps_the_session(tmp_path, monkeypatch):
+    now = [1_764_500_000.0]
+    monkeypatch.setattr(ao.time, "time", lambda: now[0])
+    monkeypatch.setattr(ao.time, "sleep", lambda s: None)
+    a = angel(tmp_path, fake=RateLimitedAngel())
+    a.login("123456", pin="1111")
+    with pytest.raises(ao.AngelRateLimit, match="pausing Angel One requests for 60 s"):
+        a.cash()
+    assert a.token_path.exists() and a._jwt == "JWT1"                    # a rate limit is not a lost session
+    n = len(a.http.calls)
+    with pytest.raises(ao.AngelRateLimit, match="not asking again"):
+        a.cash()
+    assert len(a.http.calls) == n                                       # refused locally, nothing sent
+    now[0] += 61
+    with pytest.raises(ao.AngelRateLimit, match="120 s"):               # refused again: the pause doubles
+        a.cash()
+    now[0] += 121
+    a.http.limited = False
+    assert a.cash() == 25000.5 and a._cooldown == 0                     # a normal answer resets it
+
+
+def test_history_calls_are_spaced_out(tmp_path, monkeypatch):
+    now = [1_764_500_000.0]
+    slept = []
+    monkeypatch.setattr(ao.time, "time", lambda: now[0])
+    monkeypatch.setattr(ao.time, "sleep", lambda s: (slept.append(round(s, 2)), now.__setitem__(0, now[0] + s)))
+    a = angel(tmp_path)
+    a.login("123456", pin="1111")
+    a._symbols["NSE:BANKBEES-EQ"] = "11439"
+    a._symbols["NSE:NIFTYBEES-EQ"] = "10576"
+    a.candles("NIFTYBEES", "1h", 10)
+    a.candles("BANKBEES", "1h", 10)                                     # straight after: waits ~1 s
+    assert slept and slept[-1] == 1.0

@@ -23,6 +23,14 @@ Updated 2026-11-29. Keep this short. Details live in the linked docs.
   connector (`strata@angelone`), both on the equity engine, paper first:
   [INDIAN_BROKERS.md](INDIAN_BROKERS.md). The keys aren't on the server yet.
 
+- First paper day (2026-12-02): Angel One logged in by itself, but most candle calls were refused
+  (rate limit). Fixed: candles only when due, spaced calls, back-off, one-line errors, login reminders.
+- Ubuntu's unattended upgrades restarted the strata@ services at 06:19 (needrestart). They are
+  restart-safe (state on disk, stops held at the exchange). Optional: to stop such automatic
+  restarts, so they happen only at the 03:30 reboot or by hand, create
+  `/etc/needrestart/conf.d/strata.conf` containing `$nrconf{override_rc}{qr(^strata@)} = 0;`.
+  Ishwar's call, as it also delays library security fixes for these services.
+
 ## Done
 - Phase 5 on the home server: Strata installed as systemd services, all in **paper mode**.
 - **Timed-stop trader** on CoinDCX (`strata@coindcx_trades`, [TIMED_SL_STRATEGY.md](TIMED_SL_STRATEGY.md)),
